@@ -108,6 +108,8 @@ content_type, status, content_attributes, created_at, private, source_id, sender
   (`item6.list`).
 - `GET /contacts/search?q=<identifier>` находит контакт по `identifier` (`max:<id>`);
   беседы контакта содержат `inbox_id` (`item7.*`).
+- `GET /inboxes/{id}` для API-инбокса отдаёт администратору поле `secret` (24 символа) — секрет
+  вебхука из настроек инбокса; рядом лежит `hmac_token` — это другое (проверка личности контакта).
 
 ## Не проверено
 

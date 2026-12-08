@@ -6,6 +6,9 @@ services:
     restart: unless-stopped
     stop_grace_period: 40s
     env_file: .env
+    environment:
+      # The container always listens on 3000; PORT from .env only picks the host port below.
+      PORT: 3000
     ports:
       - '${PORT:-3000}:3000'
     healthcheck:
