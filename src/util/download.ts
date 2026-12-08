@@ -1,38 +1,54 @@
-import type { DownloadedFile } from '../types.js';
+import type { DownloadFailure } from '../types.js';
 
 /**
- * Download a remote URL into memory, enforcing a size limit.
- * Used for relaying both MAX attachments (-> Chatwoot) and Chatwoot
- * attachments (-> MAX).
+ * A file could not be fetched. `failure` is what callers branch on (read structurally in `core/`);
+ * the message never carries the URL or its query (signed links, D11).
  */
-export async function downloadFile(
-  url: string,
-  maxBytes: number,
-  fallbackName = 'file',
-): Promise<DownloadedFile> {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`download failed: ${res.status} ${url}`);
-
-  const declared = res.headers.get('content-length');
-  if (declared && Number(declared) > maxBytes) {
-    throw new Error(`file too large: ${declared} > ${maxBytes} bytes`);
+export class DownloadError extends Error {
+  override readonly name = 'DownloadError';
+  constructor(
+    readonly failure: DownloadFailure,
+    message: string,
+    options?: ErrorOptions,
+  ) {
+    super(message, options);
   }
-
-  const bytes = Buffer.from(await res.arrayBuffer());
-  if (bytes.byteLength > maxBytes) {
-    throw new Error(`file too large: ${bytes.byteLength} > ${maxBytes} bytes`);
-  }
-
-  const mimeType =
-    res.headers.get('content-type')?.split(';')[0]?.trim() || 'application/octet-stream';
-  const filename = filenameFromUrl(url) ?? fallbackName;
-  return { filename, mimeType, bytes };
 }
 
+/**
+ * Body of a 2xx answer into memory, refusing more than `maxBytes` by `Content-Length` and while
+ * streaming. `abort` cancels the underlying request when the limit is hit.
+ */
+export async function readCapped(
+  res: { headers: { get(name: string): string | null }; body: AsyncIterable<Uint8Array> | null },
+  maxBytes: number,
+  abort: () => void,
+  label: string,
+): Promise<Buffer> {
+  const tooLarge = () => {
+    abort();
+    return new DownloadError('too_large', `${label}: file too large (> ${maxBytes} bytes)`);
+  };
+  if (Number(res.headers.get('content-length') ?? 0) > maxBytes) throw tooLarge();
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of res.body ?? []) {
+    size += chunk.byteLength;
+    if (size > maxBytes) throw tooLarge();
+    chunks.push(Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks);
+}
+
+/** `type/subtype; params` → `type/subtype`, or octet-stream. */
+export function mimeOf(contentType: string | null): string {
+  return contentType?.split(';')[0]?.trim().toLowerCase() || 'application/octet-stream';
+}
+
+/** Last path segment when it looks like a file name (has a dot), URL-decoded. */
 export function filenameFromUrl(url: string): string | undefined {
   try {
-    const { pathname } = new URL(url);
-    const last = pathname.split('/').filter(Boolean).pop();
+    const last = new URL(url).pathname.split('/').filter(Boolean).pop();
     return last && last.includes('.') ? decodeURIComponent(last) : undefined;
   } catch {
     return undefined;

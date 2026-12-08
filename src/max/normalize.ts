@@ -78,22 +78,88 @@ function normalize(update: MaxUpdate, botUserId?: string): InboundEvent {
   };
 }
 
-/** M3 keeps only kind and title; M5 fills URLs for download. Keyboards are not content. */
+/** MAX attachment types with a schema; anything else arriving as `unknown` is a new type. */
+const KNOWN_TYPES = new Set([
+  'image',
+  'video',
+  'audio',
+  'file',
+  'sticker',
+  'contact',
+  'share',
+  'location',
+  'inline_keyboard',
+]);
+
+/** D8: files keep their URL for download; contact/location/share become text; keyboards drop. */
 function toAttachments(list: MaxAttachment[] | null | undefined): NormalizedAttachment[] {
   const out: NormalizedAttachment[] = [];
   for (const a of list ?? []) {
     switch (a.type) {
       case 'inline_keyboard':
         break;
-      case 'share':
-        out.push({ kind: 'link' });
+      case 'file':
+        out.push({
+          kind: 'file',
+          url: a.payload.url,
+          filename: a.filename,
+          size: a.size,
+        });
         break;
-      case 'unknown':
-        out.push({ kind: 'unknown', title: a.raw_type });
+      case 'image':
+      case 'video':
+      case 'audio':
+      case 'sticker':
+        out.push({ kind: a.type, url: a.payload.url });
         break;
-      default:
-        out.push({ kind: a.type });
+      case 'contact':
+        out.push({ kind: 'contact', text: contactText(a.payload) });
+        break;
+      case 'location':
+        out.push({
+          kind: 'location',
+          text: `Геопозиция: https://yandex.ru/maps/?pt=${a.longitude},${a.latitude}&z=16`,
+        });
+        break;
+      case 'share': {
+        const lines = [a.title?.trim(), a.payload?.url?.trim()].filter(Boolean);
+        out.push({ kind: 'link', text: lines.length ? lines.join('\n') : '[вложение: share]' });
+        break;
+      }
+      case 'unknown': {
+        const type = a.raw_type ?? 'unknown';
+        out.push({
+          kind: 'unknown',
+          text: `[вложение: ${type.slice(0, 32)}]`,
+          ...(KNOWN_TYPES.has(type) ? { malformed: true } : {}),
+        });
+      }
     }
   }
   return out;
+}
+
+/**
+ * «Контакт: <имя>, <телефон>» from whatever is present: `vcf_info` (FN, TEL lines, read
+ * tolerantly, no vCard parser) and `max_info` (name).
+ */
+function contactText(p: {
+  vcf_info?: string | null;
+  max_info?: { first_name?: string; last_name?: string | null; name?: string | null } | null;
+}): string {
+  const vcf = (p.vcf_info ?? '').replace(/\r?\n[ \t]/g, ''); // unfold continuation lines
+  const field = (name: string) =>
+    vcf
+      .split(/\r?\n/)
+      .find((l) => l.toUpperCase().startsWith(name))
+      ?.replace(/^[^:]*:/, '')
+      .trim();
+  const info = p.max_info;
+  const name =
+    field('FN') ||
+    info?.name?.trim() ||
+    [info?.first_name, info?.last_name].filter(Boolean).join(' ').trim();
+  const phone = field('TEL');
+  const parts = [name, phone].filter(Boolean);
+  return parts.length ? `Контакт: ${parts.join(', ')}` : 'Контакт';
 }

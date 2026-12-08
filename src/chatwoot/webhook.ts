@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import type { AttachmentKind, NormalizedAttachment, OutboundEvent } from '../types.js';
+import { filenameFromUrl } from '../util/download.js';
 
 /** D11: a webhook whose timestamp is further than this from now (either way) is rejected. */
 export const WEBHOOK_MAX_SKEW_MS = 5 * 60 * 1000;
@@ -112,9 +113,11 @@ function normalizeMessageCreated(body: unknown, inboxId: number): OutboundEvent 
   const userId = extractPeerId(p);
   if (!userId) return { kind: 'unprocessable', event, reason: 'no valid MAX recipient' };
   const text = p.content?.trim() ? p.content : '';
+  // The original name is the last path segment of `data_url` (ActiveStorage `…/<name>`).
   const attachments = (p.attachments ?? []).map((a): NormalizedAttachment => ({
     kind: attachmentKind(a.file_type),
     url: a.data_url ?? undefined,
+    filename: a.data_url ? filenameFromUrl(a.data_url) : undefined,
   }));
   if (!text && attachments.length === 0) return { kind: 'ignored', event, reason: 'empty message' };
   return {

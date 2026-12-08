@@ -5,7 +5,7 @@ import { Agent, FormData, fetch } from 'undici';
 import { z } from 'zod';
 import type { Logger } from '../logger.js';
 import type { DownloadedFile } from '../types.js';
-import { filenameFromUrl } from '../util/download.js';
+import { DownloadError, filenameFromUrl, mimeOf, readCapped } from '../util/download.js';
 import { parseMaxJson } from './json.js';
 import {
   chatSchema,
@@ -100,13 +100,21 @@ export interface MaxClient {
   sendAction(chatId: string, action: SenderAction): Promise<void>;
   getChat(chatId: string): Promise<MaxChat>;
   getVideo(videoToken: string): Promise<MaxVideoDetails>;
-  getUploadUrl(type: UploadType): Promise<{ url: string; token?: string }>;
+  getUploadUrl(type: UploadType, signal?: AbortSignal): Promise<{ url: string; token?: string }>;
   uploadFile(
     uploadUrl: string,
     file: { data: Buffer; filename: string; contentType?: string },
     timeoutMs?: number,
+    signal?: AbortSignal,
   ): Promise<UploadResult>;
-  download(url: string, opts: { maxBytes: number; timeoutMs: number }): Promise<DownloadedFile>;
+  /**
+   * Fetch a MAX CDN file (no auth, MAX trust store). Fails with a {@link DownloadError}; when
+   * `signal` aborts, rejects with its reason. Messages carry host and path only.
+   */
+  download(
+    url: string,
+    opts: { maxBytes: number; timeoutMs: number; signal?: AbortSignal },
+  ): Promise<DownloadedFile>;
   /**
    * Authorized Bot API call returning the parsed JSON as-is (int64-safe), with the same error
    * model. For diagnostics (M1 probes) where typed methods strip fields; not for product code.
@@ -269,13 +277,13 @@ export function createMaxClient(opts: MaxClientOptions): MaxClient {
       return parseOrThrow(videoDetailsSchema, raw, 'GET /videos/{token}');
     },
 
-    async getUploadUrl(type) {
-      const raw = await call('POST', '/uploads', { query: { type } });
+    async getUploadUrl(type, signal) {
+      const raw = await call('POST', '/uploads', { query: { type }, signal });
       const ep = parseOrThrow(uploadEndpointSchema, raw, 'POST /uploads');
       return ep.token ? { url: ep.url, token: ep.token } : { url: ep.url };
     },
 
-    async uploadFile(uploadUrl, file, timeoutMs = DEFAULT_UPLOAD_TIMEOUT_MS) {
+    async uploadFile(uploadUrl, file, timeoutMs = DEFAULT_UPLOAD_TIMEOUT_MS, signal) {
       const form = new FormData();
       form.append(
         'data',
@@ -285,7 +293,7 @@ export function createMaxClient(opts: MaxClientOptions): MaxClient {
         file.filename,
       );
       // No Authorization: the upload URL is a CDN host, not the Bot API.
-      const res = await exchange('POST', new URL(uploadUrl), { body: form }, timeoutMs);
+      const res = await exchange('POST', new URL(uploadUrl), { body: form }, timeoutMs, signal);
       if (res.status < 200 || res.status >= 300) return checkResponse(res) as never;
       let parsed: unknown;
       try {
@@ -297,56 +305,37 @@ export function createMaxClient(opts: MaxClientOptions): MaxClient {
       return result.success ? result.data : {};
     },
 
-    async download(url, { maxBytes, timeoutMs }) {
+    async download(url, { maxBytes, timeoutMs, signal }) {
       const target = new URL(url);
-      const label = `GET ${target.host}${target.pathname}`;
+      const label = `MAX GET ${target.host}${target.pathname}`;
       const timeout = AbortSignal.timeout(timeoutMs);
       const controller = new AbortController();
-      let res;
       try {
-        res = await fetch(target, {
+        const res = await fetch(target, {
           dispatcher,
-          signal: AbortSignal.any([timeout, controller.signal]),
+          signal: AbortSignal.any([timeout, controller.signal, ...(signal ? [signal] : [])]),
         });
-      } catch (err) {
-        throw new MaxNetworkError(
-          `MAX ${label} network error: ${timeout.aborted ? 'timeout' : causeCode(err)}`,
-          { cause: err },
-        );
-      }
-      if (!res.ok) {
-        await res.body?.cancel().catch(() => undefined);
-        throw new MaxApiError(`MAX ${label} failed: HTTP ${res.status}`, res.status, undefined);
-      }
-      const declared = Number(res.headers.get('content-length') ?? 0);
-      if (declared > maxBytes) {
-        controller.abort();
-        throw new Error(`MAX ${label}: file too large (${declared} > ${maxBytes} bytes)`);
-      }
-      const chunks: Buffer[] = [];
-      let size = 0;
-      try {
-        for await (const chunk of res.body ?? []) {
-          size += chunk.byteLength;
-          if (size > maxBytes) {
-            controller.abort();
-            throw new Error(`MAX ${label}: file too large (> ${maxBytes} bytes)`);
-          }
-          chunks.push(Buffer.from(chunk));
+        if (!res.ok) {
+          await res.body?.cancel().catch(() => undefined);
+          throw new DownloadError(
+            res.status === 404 ? 'not_found' : 'error',
+            `${label} failed: HTTP ${res.status}`,
+          );
         }
+        return {
+          filename: filenameFromUrl(url) ?? 'file',
+          mimeType: mimeOf(res.headers.get('content-type')),
+          bytes: await readCapped(res, maxBytes, () => controller.abort(), label),
+        };
       } catch (err) {
-        if (controller.signal.aborted) throw err;
-        throw new MaxNetworkError(
-          `MAX ${label} network error: ${timeout.aborted ? 'timeout' : causeCode(err)}`,
-          { cause: err },
-        );
+        if (signal?.aborted) throw signal.reason; // the caller gave up (budget, deadline)
+        if (err instanceof DownloadError) throw err;
+        if (timeout.aborted)
+          throw new DownloadError('timeout', `${label}: timeout`, { cause: err });
+        throw new DownloadError('error', `${label} network error: ${causeCode(err)}`, {
+          cause: err,
+        });
       }
-      return {
-        filename: filenameFromUrl(url) ?? 'file',
-        mimeType:
-          res.headers.get('content-type')?.split(';')[0]?.trim() || 'application/octet-stream',
-        bytes: Buffer.concat(chunks),
-      };
     },
 
     raw: (method, path, req) => call(method, path, req),

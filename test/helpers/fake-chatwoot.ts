@@ -1,6 +1,8 @@
 import { pino } from 'pino';
 import { ChatwootApiError, type ChatwootApi } from '../../src/chatwoot/client.js';
 import type { ChatwootContact, ChatwootConversation } from '../../src/chatwoot/types.js';
+import type { DownloadedFile } from '../../src/types.js';
+import { DownloadError } from '../../src/util/download.js';
 
 export const silentLogger = pino({ level: 'silent' });
 
@@ -8,6 +10,7 @@ interface StoredMessage {
   conversationId: number;
   content: string;
   sourceId?: string;
+  files?: Array<{ filename: string; mimeType: string; size: number }>;
 }
 
 /** In-memory Chatwoot with Chatwoot's relevant quirks: fuzzy search, 422 on a taken identifier. */
@@ -122,6 +125,40 @@ export class FakeChatwoot implements ChatwootApi {
     const c = this.conversations.find((x) => x.id === conversationId);
     if (c && c.status === 'resolved' && this.reopensOnIncoming) c.status = 'open';
     return { id: this.nextId++ };
+  }
+
+  async createMessageWithAttachments(
+    conversationId: number,
+    content: string,
+    files: DownloadedFile[],
+    opts: { sourceId: string; timeoutMs: number },
+    signal?: AbortSignal,
+  ) {
+    await this.step('createMessageWithAttachments', signal);
+    this.messages.push({
+      conversationId,
+      content,
+      sourceId: opts.sourceId,
+      files: files.map((f) => ({
+        filename: f.filename,
+        mimeType: f.mimeType,
+        size: f.bytes.byteLength,
+      })),
+    });
+    return { id: this.nextId++ };
+  }
+
+  /** Files served by `downloadAttachment`, by URL; a missing URL answers 404. */
+  files = new Map<string, DownloadedFile>();
+  downloads: string[] = [];
+
+  async downloadAttachment(url: string, opts: { maxBytes: number; signal?: AbortSignal }) {
+    opts.signal?.throwIfAborted();
+    this.downloads.push(url);
+    const f = this.files.get(url);
+    if (!f) throw new DownloadError('not_found', 'Chatwoot file download failed: HTTP 404');
+    if (f.bytes.byteLength > opts.maxBytes) throw new DownloadError('too_large', 'too large');
+    return f;
   }
 
   /** `failed` marks: conversation, message id, reason. */

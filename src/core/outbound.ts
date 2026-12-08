@@ -1,17 +1,27 @@
 import type { ChatwootApi } from '../chatwoot/client.js';
 import type { Logger } from '../logger.js';
-import type { MaxClient } from '../max/client.js';
-import type { OutboundEvent, OutgoingMessage } from '../types.js';
+import type { MaxClient, OutAttachment, OutMessage, UploadType } from '../max/client.js';
+import type { NormalizedAttachment, OutboundEvent, OutgoingMessage } from '../types.js';
 import type { ClaimResult, DedupStore } from './dedup.js';
+import { formatMb } from './inbound.js';
 import { KeyedQueue } from './keyed-queue.js';
-import { errorInfo, withRetry } from './retry.js';
+import { errorInfo, withRetry, type ErrorInfo } from './retry.js';
 
 /** D9: MAX accepts at most this many characters per message. */
 export const MAX_TEXT_LENGTH = 4000;
-/** D6.5: longer than the whole retry schedule, so a slow delivery is not started twice. */
-export const OUTBOUND_PENDING_TTL_MS = 5 * 60 * 1000;
+/**
+ * D6.5: longer than any realistic delivery with uploads, so one message is not started twice.
+ * Generous on purpose: a stale `pending` only delays a duplicate webhook, and Chatwoot sends none.
+ */
+export const OUTBOUND_PENDING_TTL_MS = 30 * 60 * 1000;
 /** D6.9: Chatwoot message id → MAX mids, kept for operator deletes (M6). */
 export const SENT_MIDS_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+/** D8: a Chatwoot file may not be written yet when the webhook arrives; 404 is retried. */
+export const NOT_FOUND_RETRY_DELAYS_MS: readonly number[] = [500, 1_000, 2_000, 3_000];
+/** Per-attempt timeout of a file download from Chatwoot. */
+export const CHATWOOT_FILE_TIMEOUT_MS = 60_000;
+/** D6.3: MAX is still processing an uploaded file; retried on the normal schedule. */
+const NOT_READY = 'attachment.not.ready';
 
 /** `external_error` texts the agent sees in Chatwoot. */
 export const FAILURE_REASONS = {
@@ -19,15 +29,19 @@ export const FAILURE_REASONS = {
   rateLimited: 'MAX: превышен лимит запросов, сообщение не доставлено',
   unavailable: 'MAX недоступен, сообщение не доставлено',
   shutdown: 'Шлюз остановлен, сообщение не доставлено',
-  attachmentsOnly: 'Вложения пока не поддерживаются шлюзом',
   internal: 'Ошибка шлюза, сообщение не доставлено',
+  badOrigin: 'недопустимый адрес файла',
+  notInChatwoot: 'файл недоступен в Chatwoot',
+  uploadRejected: 'MAX не принял файл',
 } as const;
 
 export const sentMidsKey = (messageId: number): string => `cwmsg:${messageId}`;
 
 export interface OutboundDeps {
-  max: Pick<MaxClient, 'sendMessage'>;
-  chatwoot: Pick<ChatwootApi, 'markMessageFailed' | 'createPrivateNote'>;
+  max: Pick<MaxClient, 'sendMessage' | 'getUploadUrl' | 'uploadFile'>;
+  chatwoot: Pick<ChatwootApi, 'markMessageFailed' | 'createPrivateNote' | 'downloadAttachment'>;
+  /** `ATTACHMENT_LIMIT_MB` in bytes. */
+  attachmentLimitBytes: number;
   dedup: DedupStore;
   logger: Logger;
   /** Aborted near the shutdown deadline: retry waits stop, undelivered messages are marked failed. */
@@ -49,8 +63,9 @@ class DeliveryFailure extends Error {
 
 /** Chatwoot → MAX (D6): per-recipient queue → dedup by message id → send parts with retries. */
 export function createOutboundPipeline(deps: OutboundDeps): OutboundPipeline {
-  const { max, chatwoot, dedup, logger, signal } = deps;
+  const { max, chatwoot, attachmentLimitBytes, dedup, logger, signal } = deps;
   const queue = new KeyedQueue();
+  const limitText = `больше ${formatMb(attachmentLimitBytes)} МБ`;
 
   async function deliver(m: OutgoingMessage): Promise<void> {
     const ids = { conversationId: m.conversationId, messageId: m.messageId };
@@ -69,57 +84,171 @@ export function createOutboundPipeline(deps: OutboundDeps): OutboundPipeline {
       return;
     }
 
-    const parts = splitText(padQuotes(m.text));
-    if (m.attachments.length > 0) {
-      // M5 uploads the attachments here and sends them with the last part.
-      logger.warn({ ...ids, attachments: m.attachments.length }, 'attachments not relayed yet');
-    }
+    const plan = planMessages(m);
     const mids: string[] = [];
+    let failed = false;
     try {
-      if (parts.length === 0) throw new DeliveryFailure(FAILURE_REASONS.attachmentsOnly);
-      for (const part of parts) mids.push(await sendPart(m, part));
+      for (const p of plan) mids.push(await sendPlanned(m, p));
     } catch (err) {
+      failed = true;
       let reason = failureReason(err);
       if (mids.length > 0)
-        reason = `Доставлено частично (${mids.length} из ${parts.length}). ${reason}`;
+        reason = `Доставлено частично (${mids.length} из ${plan.length}). ${reason}`;
       logger.warn(
-        { ...ids, parts: parts.length, sentParts: mids.length, ...errorFields(err) },
+        { ...ids, messages: plan.length, sent: mids.length, ...errorFields(err) },
         'Chatwoot -> MAX delivery failed',
       );
       await markFailed(m, reason);
+    }
+    // Kept on a partial failure too: M6 deletes whatever was sent.
+    if (mids.length > 0) {
+      await dedup
+        .set(sentMidsKey(m.messageId), JSON.stringify(mids), SENT_MIDS_TTL_MS)
+        .catch((e: unknown) =>
+          logger.warn({ ...ids, ...errorFields(e) }, 'failed to store MAX mids'),
+        );
+    }
+    if (failed) {
       // Released so a manual resend from Chatwoot is not swallowed as a duplicate.
       await dedup
         .release(key)
         .catch((e: unknown) => logger.warn({ ...ids, ...errorFields(e) }, 'dedup release failed'));
       return;
     }
-    // Delivered: bookkeeping failures below cost at most a duplicate or an undeletable message.
-    await dedup
-      .set(sentMidsKey(m.messageId), JSON.stringify(mids), SENT_MIDS_TTL_MS)
-      .catch((e: unknown) =>
-        logger.warn({ ...ids, ...errorFields(e) }, 'failed to store MAX mids'),
-      );
+    // Delivered: a failed commit costs at most a duplicate.
     await dedup
       .commit(key)
       .catch((e: unknown) => logger.warn({ ...ids, ...errorFields(e) }, 'dedup commit failed'));
-    logger.info({ ...ids, parts: parts.length }, 'relayed Chatwoot -> MAX');
+    logger.info({ ...ids, messages: plan.length }, 'relayed Chatwoot -> MAX');
   }
 
-  /** D9: markdown first; a non-retryable 4xx (not 403) gets one plain-text attempt. */
-  async function sendPart(m: OutgoingMessage, text: string): Promise<string> {
+  /** One MAX message; attachments are downloaded and uploaded right before it is sent. */
+  async function sendPlanned(m: OutgoingMessage, p: PlannedMessage): Promise<string> {
+    if (p.files.length === 0) return sendPart(m, p.text);
+    const uploaded: OutAttachment[] = [];
+    for (const f of p.files) {
+      try {
+        uploaded.push(await relayFile(m, f));
+      } catch (err) {
+        throw new DeliveryFailure(`Вложение не доставлено: ${f.name} (${fileFailure(err)})`);
+      }
+    }
+    try {
+      return await sendPart(m, p.text, uploaded);
+    } catch (err) {
+      const names = p.files.map((f) => f.name).join(', ');
+      throw new DeliveryFailure(`Вложение не доставлено: ${names} (${failureReason(err)})`);
+    }
+  }
+
+  /** D8: Chatwoot `data_url` → `POST /uploads` → upload → attachment payload (probe item 8). */
+  async function relayFile(m: OutgoingMessage, f: PlannedFile): Promise<OutAttachment> {
     const ids = { conversationId: m.conversationId, messageId: m.messageId };
-    const send = (format?: 'markdown'): Promise<{ mid: string }> =>
-      withRetry(() => max.sendMessage({ userId: m.userId }, format ? { text, format } : { text }), {
+    const url = f.attachment.url;
+    if (!url) throw new DeliveryFailure(FAILURE_REASONS.notInChatwoot);
+    const file = await withRetry(
+      () =>
+        chatwoot.downloadAttachment(url, {
+          maxBytes: attachmentLimitBytes,
+          timeoutMs: CHATWOOT_FILE_TIMEOUT_MS,
+          signal,
+        }),
+      {
         signal,
+        delaysMs: NOT_FOUND_RETRY_DELAYS_MS,
+        retryIf: (info) => info.failure === 'not_found',
+        onRetry: (err, delayMs, retry) =>
+          logger.info(
+            { ...ids, retry, delayMs, ...errorFields(err) },
+            'Chatwoot file not there yet',
+          ),
+      },
+    );
+    const type: UploadType =
+      f.attachment.kind === 'image' ||
+      f.attachment.kind === 'video' ||
+      f.attachment.kind === 'audio'
+        ? f.attachment.kind
+        : 'file';
+    // Upload URL and upload retried together: an upload URL may be single-use.
+    const { endpoint, result } = await withRetry(
+      async () => {
+        const endpoint = await max.getUploadUrl(type, signal);
+        const result = await max.uploadFile(
+          endpoint.url,
+          { data: file.bytes, filename: f.name, contentType: file.mimeType },
+          undefined,
+          signal,
+        );
+        return { endpoint, result };
+      },
+      {
+        signal,
+        onRetry: (err, delayMs, retry) =>
+          logger.warn(
+            { ...ids, retry, delayMs, ...errorFields(err) },
+            'MAX upload failed; retrying',
+          ),
+      },
+    );
+    // Verified live (VERIFIED.md item 8): image → `photos` of the upload answer; file → its
+    // `token`; video (and, unverified, audio) → `token` from `POST /uploads`.
+    const token = result.token ?? endpoint.token;
+    if (type === 'image' && result.photos) return { type, payload: { photos: result.photos } };
+    if (token) return { type, payload: { token } };
+    throw new DeliveryFailure(FAILURE_REASONS.uploadRejected);
+  }
+
+  /** Why a file could not be fetched from Chatwoot, or the MAX-side reason. */
+  function fileFailure(err: unknown): string {
+    switch (errorInfo(err).failure) {
+      case 'too_large':
+        return limitText;
+      case 'forbidden':
+        return FAILURE_REASONS.badOrigin;
+      case undefined:
+        return failureReason(err);
+      default:
+        return FAILURE_REASONS.notInChatwoot;
+    }
+  }
+
+  /**
+   * D9: markdown first; a non-retryable 4xx (not 403; with attachments not
+   * `attachment.not.ready`) gets one plain-text attempt with the same attachments. A send with attachments also retries
+   * `attachment.not.ready` (D6.3).
+   */
+  async function sendPart(
+    m: OutgoingMessage,
+    text: string | undefined,
+    attachments: OutAttachment[] = [],
+  ): Promise<string> {
+    const ids = { conversationId: m.conversationId, messageId: m.messageId };
+    const withFiles = attachments.length > 0;
+    const send = (format?: 'markdown'): Promise<{ mid: string }> => {
+      const body: OutMessage = {};
+      if (text) body.text = text;
+      if (format) body.format = format;
+      if (withFiles) body.attachments = attachments;
+      return withRetry(() => max.sendMessage({ userId: m.userId }, body), {
+        signal,
+        retryIf: withFiles ? retryableOrNotReady : undefined,
         onRetry: (err, delayMs, retry) =>
           logger.warn({ ...ids, retry, delayMs, ...errorFields(err) }, 'MAX send failed; retrying'),
       });
+    };
+    if (!text) return (await send()).mid;
     try {
       return (await send('markdown')).mid;
     } catch (err) {
-      const { status, retryable } = errorInfo(err);
+      const { status, code, retryable } = errorInfo(err);
       const markupRejected =
-        status !== undefined && status >= 400 && status < 500 && status !== 403 && !retryable;
+        status !== undefined &&
+        status >= 400 &&
+        status < 500 &&
+        status !== 403 &&
+        !(withFiles && code === NOT_READY) &&
+        !retryable;
       if (!markupRejected) throw err;
       const { mid } = await send();
       logger.info(
@@ -172,6 +301,39 @@ export function createOutboundPipeline(deps: OutboundDeps): OutboundPipeline {
       }
     },
   };
+}
+
+interface PlannedFile {
+  attachment: NormalizedAttachment;
+  /** Original name (from `data_url`), used for the upload and in failure reasons. */
+  name: string;
+}
+
+interface PlannedMessage {
+  text?: string;
+  files: PlannedFile[];
+}
+
+/**
+ * D8 «Состав сообщений»: text parts as in D9; images and videos together in one message with
+ * the last text part as caption; each file and audio its own message after that, in order.
+ */
+export function planMessages(m: OutgoingMessage): PlannedMessage[] {
+  const files = m.attachments.map((attachment, i) => ({
+    attachment,
+    name: attachment.filename || `file-${i + 1}`,
+  }));
+  const isMedia = (f: PlannedFile) =>
+    f.attachment.kind === 'image' || f.attachment.kind === 'video';
+  const plan: PlannedMessage[] = splitText(padQuotes(m.text)).map((text) => ({ text, files: [] }));
+  const media = files.filter(isMedia);
+  if (media.length > 0) plan.push({ text: plan.pop()?.text, files: media });
+  for (const f of files.filter((x) => !isMedia(x))) plan.push({ files: [f] });
+  return plan;
+}
+
+function retryableOrNotReady(info: ErrorInfo): boolean {
+  return info.retryable || (info.status === 400 && info.code === NOT_READY);
 }
 
 /**

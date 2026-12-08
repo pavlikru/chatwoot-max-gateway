@@ -5,7 +5,6 @@ import {
   DeliveryPendingError,
   EVENT_DEADLINE_MS,
   createInboundPipeline,
-  renderContent,
 } from '../src/core/inbound.js';
 import type { IncomingMessage } from '../src/types.js';
 import { FakeChatwoot, silentLogger } from './helpers/fake-chatwoot.js';
@@ -24,7 +23,17 @@ const msg = (mid: string, extra: Partial<IncomingMessage> = {}): IncomingMessage
 function setup() {
   const chatwoot = new FakeChatwoot();
   const dedup = new InMemoryDedupStore();
-  const inbound = createInboundPipeline({ chatwoot, dedup, inboxId: 7, logger: silentLogger });
+  const max = {
+    download: () => Promise.reject(new Error('no downloads in these tests')),
+  };
+  const inbound = createInboundPipeline({
+    chatwoot,
+    max,
+    attachmentLimitBytes: 1024,
+    dedup,
+    inboxId: 7,
+    logger: silentLogger,
+  });
   const send = (m: IncomingMessage) => inbound.handle({ kind: 'message', message: m });
   return { chatwoot, dedup, inbound, send };
 }
@@ -174,13 +183,4 @@ describe('event deadline', () => {
     expect(chatwoot.messages).toEqual([]);
     expect(chatwoot.calls).toEqual(['searchContacts']); // only the first one's stuck call
   });
-});
-
-it('renders one placeholder line per attachment', () => {
-  expect(
-    renderContent(msg('m', { text: 'see', attachments: [{ kind: 'image' }, { kind: 'file' }] })),
-  ).toBe('see\n[вложение: image]\n[вложение: file]');
-  expect(renderContent(msg('m', { text: '', attachments: [{ kind: 'sticker' }] }))).toBe(
-    '[вложение: sticker]',
-  );
 });

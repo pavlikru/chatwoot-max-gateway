@@ -7,12 +7,19 @@ import {
   MAX_TEXT_LENGTH,
   createOutboundPipeline,
   padQuotes,
+  planMessages,
   sentMidsKey,
   splitText,
 } from '../src/core/outbound.js';
 import { MAX_RETRY_AFTER_MS, RETRY_DELAYS_MS } from '../src/core/retry.js';
-import { MaxApiError, MaxNetworkError, type OutMessage } from '../src/max/client.js';
-import type { OutboundEvent, OutgoingMessage } from '../src/types.js';
+import {
+  MaxApiError,
+  MaxNetworkError,
+  type OutMessage,
+  type UploadType,
+} from '../src/max/client.js';
+import type { NormalizedAttachment, OutboundEvent, OutgoingMessage } from '../src/types.js';
+import { DownloadError } from '../src/util/download.js';
 import { FakeChatwoot } from './helpers/fake-chatwoot.js';
 
 afterEach(() => {
@@ -24,7 +31,8 @@ type Outcome = Error | (() => Promise<void>);
 /** Fake MAX: each call takes the next scripted outcome for its recipient (none → success). */
 class FakeMax {
   calls: Array<{ userId: string; text?: string; format?: string; at: number }> = [];
-  sent: Array<{ userId: string; text?: string; format?: string }> = [];
+  sent: Array<{ userId: string; text?: string; format?: string; attachments?: unknown[] }> = [];
+  uploads: Array<{ type: string; filename: string; contentType?: string }> = [];
   script = new Map<string, Outcome[]>();
   private n = 0;
 
@@ -39,8 +47,27 @@ class FakeMax {
     const next = this.script.get(userId)?.shift();
     if (next instanceof Error) throw next;
     if (next) await next();
-    this.sent.push({ userId, text: body.text, format: body.format });
+    this.sent.push({
+      userId,
+      text: body.text,
+      format: body.format,
+      ...(body.attachments ? { attachments: body.attachments } : {}),
+    });
     return { mid: `mid.${++this.n}` };
+  }
+
+  /** Answers as observed live (VERIFIED.md item 8); audio is assumed to behave like video. */
+  async getUploadUrl(type: UploadType) {
+    const url = `https://upload.invalid/${type}`;
+    return type === 'video' || type === 'audio' ? { url, token: `${type}-token` } : { url };
+  }
+
+  async uploadFile(url: string, file: { data: Buffer; filename: string; contentType?: string }) {
+    const type = url.split('/').pop() ?? '';
+    this.uploads.push({ type, filename: file.filename, contentType: file.contentType });
+    if (type === 'image') return { photos: { p1: { token: `photo:${file.filename}` } } };
+    if (type === 'file') return { token: `file:${file.filename}`, fileId: 1 };
+    return {};
   }
 }
 
@@ -48,6 +75,7 @@ const apiError = (status: number, code?: string, retryAfterMs?: number) =>
   new MaxApiError(`MAX POST /messages failed: HTTP ${status}`, status, code, retryAfterMs);
 
 const USER = '9223372036854775807';
+const LIMIT = 1024 * 1024;
 const TEXT = 'SYNTHETIC_OUTBOUND_TEXT_7f2a';
 
 function message(messageId: number, over: Partial<OutgoingMessage> = {}): OutboundEvent {
@@ -72,7 +100,14 @@ function setup() {
   const chatwoot = new FakeChatwoot();
   const dedup = new InMemoryDedupStore();
   const stop = new AbortController();
-  const pipeline = createOutboundPipeline({ max, chatwoot, dedup, logger, signal: stop.signal });
+  const pipeline = createOutboundPipeline({
+    max,
+    chatwoot,
+    attachmentLimitBytes: LIMIT,
+    dedup,
+    logger,
+    signal: stop.signal,
+  });
   return { max, chatwoot, dedup, stop, pipeline, logs };
 }
 
@@ -92,7 +127,7 @@ describe('delivery', () => {
     expect(f.chatwoot.failedMarks).toEqual([]);
     const logs = f.logs.join('');
     expect(logs).toContain('relayed Chatwoot -> MAX');
-    expect(logs).toContain('"parts":1');
+    expect(logs).toContain('"messages":1');
     expect(logs).not.toContain(TEXT);
     expect(logs).not.toContain(USER);
   });
@@ -130,15 +165,6 @@ describe('delivery', () => {
     const f = setup();
     await f.pipeline.handle(message(1, { text: '> q\nafter' }));
     expect(f.max.sent[0]?.text).toBe('> q\n\nafter');
-  });
-
-  it('sends the text of a message with attachments and warns that attachments were skipped', async () => {
-    const f = setup();
-    await f.pipeline.handle(
-      message(1, { attachments: [{ kind: 'image', url: 'https://c/a' }, { kind: 'file' }] }),
-    );
-    expect(f.max.sent).toHaveLength(1);
-    expect(f.logs.join('').match(/attachments not relayed yet/g)).toHaveLength(1);
   });
 });
 
@@ -241,13 +267,6 @@ describe('failure reporting', () => {
     );
   });
 
-  it('attachments-only message → failed with the "not supported" reason, nothing sent', async () => {
-    const f = setup();
-    await f.pipeline.handle(message(1, { text: '', attachments: [{ kind: 'image' }] }));
-    expect(f.max.calls).toEqual([]);
-    expect(f.chatwoot.failedMarks[0]?.reason).toBe('Вложения пока не поддерживаются шлюзом');
-  });
-
   it('PATCH fails → private note; both fail → error log, no throw', async () => {
     const f = setup();
     f.max.on(USER, apiError(403, 'chat.denied'), apiError(403, 'chat.denied'));
@@ -327,5 +346,212 @@ describe('padQuotes', () => {
     expect(padQuotes('> a\n\nnext')).toBe('> a\n\nnext');
     expect(padQuotes('text\n> a')).toBe('text\n> a');
     expect(padQuotes('```\n> not a quote\ncode\n```')).toBe('```\n> not a quote\ncode\n```');
+  });
+});
+
+describe('attachments (D8)', () => {
+  const CW = 'https://chatwoot.example';
+  const SECRET = 'SIGNEDBLOBID';
+  const att = (kind: NormalizedAttachment['kind'], name: string): NormalizedAttachment => ({
+    kind,
+    url: `${CW}/rails/active_storage/blobs/redirect/${SECRET}/${name}?disposition=QUERYSECRET`,
+    filename: name,
+  });
+  const serve = (f: ReturnType<typeof setup>, a: NormalizedAttachment, mime = 'image/jpeg') =>
+    f.chatwoot.files.set(a.url ?? '', { filename: 'file', mimeType: mime, bytes: Buffer.alloc(8) });
+  const withFiles = (
+    f: ReturnType<typeof setup>,
+    text: string,
+    ...list: NormalizedAttachment[]
+  ) => {
+    for (const a of list) serve(f, a);
+    return message(1, { text, attachments: list });
+  };
+  const notReady = () => apiError(400, 'attachment.not.ready');
+
+  it('text + 2 images → one message, last text part as caption, photos payload', async () => {
+    const f = setup();
+    await f.pipeline.handle(withFiles(f, TEXT, att('image', 'a.jpg'), att('image', 'b.png')));
+    expect(f.max.sent).toEqual([
+      {
+        userId: USER,
+        text: TEXT,
+        format: 'markdown',
+        attachments: [
+          { type: 'image', payload: { photos: { p1: { token: 'photo:a.jpg' } } } },
+          { type: 'image', payload: { photos: { p1: { token: 'photo:b.png' } } } },
+        ],
+      },
+    ]);
+    expect(f.max.uploads.map((u) => [u.type, u.filename, u.contentType])).toEqual([
+      ['image', 'a.jpg', 'image/jpeg'],
+      ['image', 'b.png', 'image/jpeg'],
+    ]);
+    expect(JSON.parse((await f.dedup.get(sentMidsKey(1))) ?? '[]')).toEqual(['mid.1']);
+  });
+
+  it('long text + video: earlier parts alone, the last part captions the video', async () => {
+    const f = setup();
+    const text = 'a'.repeat(MAX_TEXT_LENGTH) + '\n\nlast';
+    await f.pipeline.handle(withFiles(f, text, att('video', 'v.mp4')));
+    expect(f.max.sent.map((s) => [s.text?.length, s.attachments])).toEqual([
+      [MAX_TEXT_LENGTH, undefined],
+      [4, [{ type: 'video', payload: { token: 'video-token' } }]],
+    ]);
+  });
+
+  it('text + file → two messages; the file has no text and no format', async () => {
+    const f = setup();
+    await f.pipeline.handle(withFiles(f, TEXT, att('file', 'a.pdf')));
+    expect(f.max.sent).toEqual([
+      { userId: USER, text: TEXT, format: 'markdown' },
+      { userId: USER, attachments: [{ type: 'file', payload: { token: 'file:a.pdf' } }] },
+    ]);
+    expect(JSON.parse((await f.dedup.get(sentMidsKey(1))) ?? '[]')).toEqual(['mid.1', 'mid.2']);
+  });
+
+  it('file + image + audio (no text): media first, then file and audio in order', async () => {
+    const f = setup();
+    await f.pipeline.handle(
+      withFiles(f, '', att('file', 'a.pdf'), att('image', 'b.jpg'), att('audio', 'c.mp3')),
+    );
+    expect(f.max.sent.map((s) => s.attachments)).toEqual([
+      [{ type: 'image', payload: { photos: { p1: { token: 'photo:b.jpg' } } } }],
+      [{ type: 'file', payload: { token: 'file:a.pdf' } }],
+      [{ type: 'audio', payload: { token: 'audio-token' } }],
+    ]);
+    expect(f.max.sent.every((s) => s.text === undefined && s.format === undefined)).toBe(true);
+  });
+
+  it('Chatwoot 404 right after the webhook is retried at 0.5, 1, 2, 3 s', async () => {
+    vi.useFakeTimers();
+    const f = setup();
+    const a = att('image', 'a.jpg');
+    const at: number[] = [];
+    const download = f.chatwoot.downloadAttachment.bind(f.chatwoot);
+    f.chatwoot.downloadAttachment = async (url, opts) => {
+      at.push(Date.now());
+      if (at.length === 3) serve(f, a);
+      return download(url, opts);
+    };
+    const start = Date.now();
+    await settle(f.pipeline.handle(message(1, { text: '', attachments: [a] })));
+    expect(at.map((t) => t - start)).toEqual([0, 500, 1500]);
+    expect(f.max.sent).toHaveLength(1);
+  });
+
+  it('a file that never appears → failed after 4 retries; partial delivery and mids kept', async () => {
+    vi.useFakeTimers();
+    const f = setup();
+    const a = att('file', 'a.pdf');
+    await settle(f.pipeline.handle(message(1, { attachments: [a] })));
+    expect(f.chatwoot.downloads).toHaveLength(5);
+    expect(f.max.sent.map((s) => s.text)).toEqual([TEXT]);
+    expect(f.chatwoot.failedMarks).toEqual([
+      {
+        conversationId: 12,
+        messageId: 1,
+        reason:
+          'Доставлено частично (1 из 2). Вложение не доставлено: a.pdf (файл недоступен в Chatwoot)',
+      },
+    ]);
+    expect(JSON.parse((await f.dedup.get(sentMidsKey(1))) ?? '[]')).toEqual(['mid.1']);
+    expect(await f.dedup.claim('out:1')).toBe('owned'); // released for a manual resend
+    const logs = f.logs.join('');
+    expect(logs).not.toContain(SECRET);
+    expect(logs).not.toContain('QUERYSECRET');
+    expect(logs).not.toContain(CW);
+  });
+
+  it.each([
+    [new DownloadError('forbidden', 'x'), 'недопустимый адрес файла'],
+    [new DownloadError('too_large', 'x'), 'больше 1 МБ'],
+    [new DownloadError('timeout', 'x'), 'файл недоступен в Chatwoot'],
+  ])('download failure %# → failed with the file name, nothing sent', async (err, why) => {
+    const f = setup();
+    f.chatwoot.downloadAttachment = () => Promise.reject(err);
+    await f.pipeline.handle(message(1, { text: '', attachments: [att('image', 'a.jpg')] }));
+    expect(f.max.calls).toEqual([]);
+    expect(f.chatwoot.failedMarks[0]?.reason).toBe(`Вложение не доставлено: a.jpg (${why})`);
+    expect(await f.dedup.get(sentMidsKey(1))).toBeUndefined();
+  });
+
+  it('attachment.not.ready is retried on the schedule, then succeeds', async () => {
+    vi.useFakeTimers();
+    const f = setup();
+    f.max.on(USER, notReady(), notReady());
+    const start = Date.now();
+    await settle(f.pipeline.handle(withFiles(f, TEXT, att('image', 'a.jpg'))));
+    expect(f.max.calls.map((c) => c.at - start)).toEqual([0, 1000, 3000]);
+    expect(f.max.calls.every((c) => c.format === 'markdown')).toBe(true);
+    expect(f.max.sent).toHaveLength(1);
+    expect(f.max.uploads).toHaveLength(1); // not uploaded again
+    expect(f.chatwoot.failedMarks).toEqual([]);
+  });
+
+  it('attachment.not.ready exhausted → failed with the file name; no plain-text fallback', async () => {
+    vi.useFakeTimers();
+    const f = setup();
+    f.max.on(USER, ...Array.from({ length: 6 }, notReady));
+    await settle(f.pipeline.handle(withFiles(f, TEXT, att('image', 'a.jpg'))));
+    expect(f.max.calls).toHaveLength(6);
+    expect(f.max.calls.every((c) => c.format === 'markdown')).toBe(true);
+    expect(f.chatwoot.failedMarks[0]?.reason).toBe(
+      'Вложение не доставлено: a.jpg (MAX отклонил сообщение (attachment.not.ready))',
+    );
+    expect(f.logs.join('')).not.toContain('sent as plain text');
+  });
+
+  it('a text-only part does not retry attachment.not.ready (M4 behaviour kept)', async () => {
+    const f = setup();
+    f.max.on(USER, notReady(), notReady());
+    await f.pipeline.handle(message(1));
+    expect(f.max.calls.map((c) => c.format)).toEqual(['markdown', undefined]);
+    expect(f.chatwoot.failedMarks[0]?.reason).toBe('MAX отклонил сообщение (attachment.not.ready)');
+  });
+
+  it('caption rejected as markdown → resent as plain text with the same attachments', async () => {
+    const f = setup();
+    f.max.on(USER, apiError(400, 'proto.payload'));
+    await f.pipeline.handle(withFiles(f, TEXT, att('image', 'a.jpg')));
+    expect(f.max.calls.map((c) => c.format)).toEqual(['markdown', undefined]);
+    expect(f.max.sent[0]?.attachments).toHaveLength(1);
+    expect(f.max.uploads).toHaveLength(1);
+  });
+
+  it('a file without data_url fails as unavailable; name falls back to its position', async () => {
+    const f = setup();
+    await f.pipeline.handle(message(1, { text: '', attachments: [{ kind: 'file' }] }));
+    expect(f.chatwoot.failedMarks[0]?.reason).toBe(
+      'Вложение не доставлено: file-1 (файл недоступен в Chatwoot)',
+    );
+  });
+});
+
+describe('planMessages', () => {
+  const m = (text: string, kinds: NormalizedAttachment['kind'][]): OutgoingMessage => ({
+    messageId: 1,
+    conversationId: 1,
+    userId: '1',
+    text,
+    attachments: kinds.map((kind) => ({ kind })),
+  });
+  const shape = (o: OutgoingMessage) =>
+    planMessages(o).map((p) => [p.text ?? null, p.files.map((f) => f.attachment.kind)]);
+
+  it('composes per D8', () => {
+    expect(shape(m('t', []))).toEqual([['t', []]]);
+    expect(shape(m('t', ['image', 'video']))).toEqual([['t', ['image', 'video']]]);
+    expect(shape(m('', ['image']))).toEqual([[null, ['image']]]);
+    expect(shape(m('t', ['file', 'audio']))).toEqual([
+      ['t', []],
+      [null, ['file']],
+      [null, ['audio']],
+    ]);
+    expect(shape(m('', ['audio', 'image', 'file']))).toEqual([
+      [null, ['image']],
+      [null, ['audio']],
+      [null, ['file']],
+    ]);
   });
 });

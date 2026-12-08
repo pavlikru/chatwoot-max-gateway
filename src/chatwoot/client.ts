@@ -1,6 +1,7 @@
 import type { Config } from '../config.js';
 import type { Logger } from '../logger.js';
 import type { DownloadedFile } from '../types.js';
+import { DownloadError, mimeOf, readCapped } from '../util/download.js';
 import type { ChatwootContact, ChatwootConversation, ChatwootMessage } from './types.js';
 
 /** Chatwoot answered with a non-2xx status. The body is not kept: it may echo personal data. */
@@ -47,6 +48,22 @@ export interface ChatwootApi {
     opts?: { sourceId?: string },
     signal?: AbortSignal,
   ): Promise<ChatwootMessage>;
+  /** Incoming message with files (multipart); `sourceId` is the MAX `mid`. */
+  createMessageWithAttachments(
+    conversationId: number,
+    content: string,
+    files: DownloadedFile[],
+    opts: { sourceId: string; timeoutMs: number },
+    signal?: AbortSignal,
+  ): Promise<ChatwootMessage>;
+  /**
+   * Fetch an attachment by its `data_url` (D8): only on the `CHATWOOT_URL` origin, redirects
+   * followed, no auth header. Fails with a {@link DownloadError} whose message has no URL.
+   */
+  downloadAttachment(
+    url: string,
+    opts: { maxBytes: number; timeoutMs: number; signal?: AbortSignal },
+  ): Promise<DownloadedFile>;
   /** Mark an outgoing message as not delivered; the agent sees `reason` (D6). */
   markMessageFailed(conversationId: number, messageId: number, reason: string): Promise<void>;
   /** Private note (agents only); comes back through the webhook with `private: true`. */
@@ -73,10 +90,15 @@ export class ChatwootClient implements ChatwootApi {
     this.base = `${config.chatwootUrl}/api/v1/accounts/${config.chatwootAccountId}`;
   }
 
-  private async request<T>(path: string, init: RequestInit = {}, expectJson = true): Promise<T> {
+  private async request<T>(
+    path: string,
+    init: RequestInit = {},
+    expectJson = true,
+    timeoutMs = this.timeoutMs,
+  ): Promise<T> {
     const label = `Chatwoot ${init.method ?? 'GET'} ${path.split('?')[0]}`;
     // Per-request timeout, plus the caller's deadline (D6.4) when given.
-    const timeout = AbortSignal.timeout(this.timeoutMs);
+    const timeout = AbortSignal.timeout(timeoutMs);
     const caller = init.signal ?? undefined;
     let res: Response;
     try {
@@ -224,22 +246,68 @@ export class ChatwootClient implements ChatwootApi {
     );
   }
 
-  /** Create an incoming message with one or more file attachments (multipart). */
   async createMessageWithAttachments(
     conversationId: number,
     content: string,
     files: DownloadedFile[],
+    opts: { sourceId: string; timeoutMs: number },
+    signal?: AbortSignal,
   ): Promise<ChatwootMessage> {
     const form = new FormData();
     form.append('content', content);
     form.append('message_type', 'incoming');
+    form.append('source_id', opts.sourceId);
     for (const file of files) {
       const blob = new Blob([new Uint8Array(file.bytes)], { type: file.mimeType });
       form.append('attachments[]', blob, file.filename);
     }
-    return this.request<ChatwootMessage>(`/conversations/${conversationId}/messages`, {
-      method: 'POST',
-      body: form,
-    });
+    return this.request<ChatwootMessage>(
+      `/conversations/${conversationId}/messages`,
+      { method: 'POST', body: form, signal },
+      true,
+      opts.timeoutMs,
+    );
+  }
+
+  async downloadAttachment(
+    url: string,
+    opts: { maxBytes: number; timeoutMs: number; signal?: AbortSignal },
+  ): Promise<DownloadedFile> {
+    const label = 'Chatwoot file download';
+    let target: URL;
+    try {
+      target = new URL(url);
+    } catch {
+      throw new DownloadError('forbidden', `${label}: invalid URL`);
+    }
+    if (target.origin !== new URL(this.config.chatwootUrl).origin) {
+      throw new DownloadError('forbidden', `${label}: not on the Chatwoot origin`);
+    }
+    const timeout = AbortSignal.timeout(opts.timeoutMs);
+    const controller = new AbortController();
+    const signals = [timeout, controller.signal, ...(opts.signal ? [opts.signal] : [])];
+    try {
+      // No api-access-token: `data_url` is a signed link, and a custom header would follow the
+      // redirect to the storage host.
+      const res = await fetch(target, { redirect: 'follow', signal: AbortSignal.any(signals) });
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => undefined);
+        throw new DownloadError(
+          res.status === 404 ? 'not_found' : 'error',
+          `${label} failed: HTTP ${res.status}`,
+        );
+      }
+      return {
+        filename: 'file', // the caller names it from `data_url` (webhook normalization)
+        mimeType: mimeOf(res.headers.get('content-type')),
+        bytes: await readCapped(res, opts.maxBytes, () => controller.abort(), label),
+      };
+    } catch (err) {
+      if (opts.signal?.aborted) throw opts.signal.reason;
+      if (err instanceof DownloadError) throw err;
+      throw new DownloadError(timeout.aborted ? 'timeout' : 'error', `${label} failed`, {
+        cause: err,
+      });
+    }
   }
 }

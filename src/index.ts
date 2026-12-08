@@ -40,6 +40,8 @@ async function main(): Promise<void> {
 
   const inbound = createInboundPipeline({
     chatwoot,
+    max,
+    attachmentLimitBytes: config.maxAttachmentBytes,
     dedup,
     inboxId: config.chatwootInboxId,
     logger,
@@ -53,6 +55,7 @@ async function main(): Promise<void> {
     {
       max,
       chatwoot,
+      attachmentLimitBytes: config.maxAttachmentBytes,
       dedup,
       inboxId: config.chatwootInboxId,
       chatIdFor: inbound.chatIdFor,
@@ -130,6 +133,7 @@ const SHUTDOWN_MARK_RESERVE_MS = 10_000;
 interface OutboundDeps {
   max: MaxClient;
   chatwoot: ChatwootClient;
+  attachmentLimitBytes: number;
   dedup: DedupStore;
   inboxId: number;
   /** user_id → dialog chat_id seen on inbound (typing indicator, D10). */

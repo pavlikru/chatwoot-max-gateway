@@ -13,17 +13,21 @@ export type AttachmentKind =
 /**
  * A normalized attachment.
  *
- * - When flowing MAX -> Chatwoot, `url` is a remote MAX URL to download.
- * - When flowing Chatwoot -> MAX, `url` is the Chatwoot `data_url` to download.
- * - `text` carries a human-readable fallback for kinds that cannot be
- *   re-uploaded (e.g. `video`, `link`, `location`).
+ * - MAX → Chatwoot: downloadable kinds (`image`, `video`, `audio`, `file`, `sticker`) carry the
+ *   signed MAX `url`; text-only kinds (`contact`, `location`, `link`, `unknown`) carry `text`.
+ * - Chatwoot → MAX: `url` is the Chatwoot `data_url`; the kind is the MAX upload type.
  */
 export interface NormalizedAttachment {
   kind: AttachmentKind;
   url?: string;
-  title?: string;
-  mimeType?: string;
+  /** Original file name, when the source states one (MAX `file.filename`). */
+  filename?: string;
+  /** Declared size in bytes, when the source states one. */
+  size?: number;
+  /** The line shown instead of a file (text-only kinds). */
   text?: string;
+  /** `unknown` only: a known MAX type whose payload failed validation (worth a warning). */
+  malformed?: boolean;
 }
 
 /** A message a MAX user sent to the bot in a dialog, normalized for the inbound pipeline. */
@@ -64,7 +68,7 @@ export interface OutgoingMessage {
   userId: string;
   /** Message text; empty when the message carries only attachments. */
   text: string;
-  /** `url` is the Chatwoot `data_url`. shortcut: not uploaded until M5, only counted. */
+  /** `url` is the Chatwoot `data_url`; kind is `image`, `video`, `audio` or `file`. */
   attachments: NormalizedAttachment[];
 }
 
@@ -82,3 +86,16 @@ export interface DownloadedFile {
   mimeType: string;
   bytes: Buffer;
 }
+
+/** Why a file could not be downloaded (carried as `failure` on the thrown error). */
+export type DownloadFailure =
+  /** Over `ATTACHMENT_LIMIT_MB`, declared or while reading. */
+  | 'too_large'
+  /** The per-file timeout fired. */
+  | 'timeout'
+  /** HTTP 404: the file is not (yet) there. */
+  | 'not_found'
+  /** The URL is not on the allowed origin. */
+  | 'forbidden'
+  /** Any other HTTP or network error. */
+  | 'error';

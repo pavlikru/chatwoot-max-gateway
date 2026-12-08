@@ -28,6 +28,8 @@ function setup() {
   const dedup = new InMemoryDedupStore();
   const inbound = createInboundPipeline({
     chatwoot,
+    max: { download: () => Promise.reject(new Error('not used')) },
+    attachmentLimitBytes: 1024,
     dedup,
     inboxId: 7,
     logger: silentLogger,

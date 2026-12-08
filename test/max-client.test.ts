@@ -223,6 +223,24 @@ describe('MaxClient requests', () => {
     expect(err.message).toMatch(/too large/);
     expect(err.message).not.toContain('token=q');
   });
+
+  it('download: 404 → not_found DownloadError; a caller abort rejects with its reason', async () => {
+    handler = (_req, res) => {
+      res.writeHead(404);
+      res.end();
+    };
+    const err = await rejection(() =>
+      client.download(`${base}/f?sig=q`, { maxBytes: 10, timeoutMs: 1000 }),
+    );
+    expect(err).toMatchObject({ name: 'DownloadError', failure: 'not_found' });
+    expect(err.message).not.toContain('sig=q');
+    handler = () => undefined; // never answers
+    const ac = new AbortController();
+    const p = client.download(`${base}/f`, { maxBytes: 10, timeoutMs: 5000, signal: ac.signal });
+    const reason = new Error('budget exceeded');
+    setTimeout(() => ac.abort(reason), 20);
+    await expect(p).rejects.toBe(reason);
+  });
 });
 
 describe('MaxClient errors', () => {

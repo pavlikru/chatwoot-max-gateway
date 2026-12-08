@@ -61,19 +61,66 @@ describe('normalizeUpdate: message_created', () => {
     const e = normalizeUpdate(u, BOT);
     expect(e.kind === 'message' && e.message).toMatchObject({
       text: FORWARD_PREFIX,
-      attachments: [{ kind: 'image' }],
+      attachments: [{ kind: 'image', url: 'https://i.oneme.ru/i?r=FAKE' }],
     });
   });
 
   it.each([
-    ['message_image', 'image'],
-    ['message_file', 'file'],
-    ['message_video', 'video'],
-    ['message_sticker', 'sticker'],
-  ])('%s → attachment %s with empty text', (name, kind) => {
+    ['message_image', { kind: 'image', url: 'https://i.oneme.ru/i?r=FAKE' }],
+    [
+      'message_file',
+      {
+        kind: 'file',
+        url: 'https://fd.oneme.ru/getfile?rq=FAKE&expires=1796764800',
+        filename: 'document.pdf',
+        size: 592,
+      },
+    ],
+    ['message_video', { kind: 'video', url: expect.stringContaining('okcdn.ru/?expires=') }],
+    [
+      'message_sticker',
+      { kind: 'sticker', url: 'https://i.oneme.ru/getSmile?smileId=FAKE&smileType=FAKE' },
+    ],
+  ])('%s → downloadable attachment with its URL, empty text', (name, attachment) => {
     const m = message(name);
     expect(m.text).toBe('');
-    expect(m.attachments).toEqual([{ kind }]);
+    expect(m.attachments).toEqual([attachment]);
+  });
+
+  it('contact, location and share become text; keyboards drop; unknown types are marked', () => {
+    const u = fixture('message_text');
+    (u.message as { body: Record<string, unknown> }).body.attachments = [
+      {
+        type: 'contact',
+        payload: {
+          vcf_info:
+            'BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Пётр\r\nTEL;TYPE=cell:+79990000000\r\nEND:VCARD',
+        },
+      },
+      {
+        type: 'contact',
+        payload: { max_info: { user_id: 5, first_name: 'Анна', last_name: 'К' } },
+      },
+      { type: 'contact', payload: {} },
+      { type: 'location', latitude: 55.75, longitude: 37.62 },
+      { type: 'share', payload: { url: 'https://example.com/a' }, title: 'Статья' },
+      { type: 'share', payload: { url: 'https://example.com/b' } },
+      { type: 'inline_keyboard', payload: { buttons: [] } },
+      { type: 'poll', payload: {} },
+      { type: 'image', payload: { photo_id: 1 } },
+    ];
+    expect(message('message_text').attachments).toEqual([]); // fixture itself untouched
+    const e = normalizeUpdate(u, BOT);
+    expect(e.kind === 'message' && e.message.attachments).toEqual([
+      { kind: 'contact', text: 'Контакт: Пётр, +79990000000' },
+      { kind: 'contact', text: 'Контакт: Анна К' },
+      { kind: 'contact', text: 'Контакт' },
+      { kind: 'location', text: 'Геопозиция: https://yandex.ru/maps/?pt=37.62,55.75&z=16' },
+      { kind: 'link', text: 'Статья\nhttps://example.com/a' },
+      { kind: 'link', text: 'https://example.com/b' },
+      { kind: 'unknown', text: '[вложение: poll]' },
+      { kind: 'unknown', text: '[вложение: image]', malformed: true },
+    ]);
   });
 
   it('keeps int64 ids exact', () => {
