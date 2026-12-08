@@ -24,6 +24,8 @@ export interface ChatwootApi {
       identifier: string;
       name: string;
       additionalAttributes?: Record<string, string | undefined>;
+      /** D10: Chatwoot downloads it itself. */
+      avatarUrl?: string;
     },
     signal?: AbortSignal,
   ): Promise<ChatwootContact>;
@@ -42,12 +44,22 @@ export interface ChatwootApi {
     status: 'open',
     signal?: AbortSignal,
   ): Promise<void>;
+  /** Incoming text message; `inReplyTo` sets `content_attributes.in_reply_to` (D7). */
   createTextMessage(
     conversationId: number,
     content: string,
-    opts?: { sourceId?: string },
+    opts?: { sourceId?: string; inReplyTo?: number },
     signal?: AbortSignal,
   ): Promise<ChatwootMessage>;
+  /**
+   * One page (20) of a conversation's messages, ascending: the newest page, or the page just
+   * older than message `before` (VERIFIED.md, «Список сообщений»).
+   */
+  listMessages(
+    conversationId: number,
+    opts?: { before?: number },
+    signal?: AbortSignal,
+  ): Promise<ChatwootMessage[]>;
   /** Incoming message with files (multipart); `sourceId` is the MAX `mid`. */
   createMessageWithAttachments(
     conversationId: number,
@@ -67,7 +79,12 @@ export interface ChatwootApi {
   /** Mark an outgoing message as not delivered; the agent sees `reason` (D6). */
   markMessageFailed(conversationId: number, messageId: number, reason: string): Promise<void>;
   /** Private note (agents only); comes back through the webhook with `private: true`. */
-  createPrivateNote(conversationId: number, content: string): Promise<void>;
+  createPrivateNote(
+    conversationId: number,
+    content: string,
+    opts?: { inReplyTo?: number },
+    signal?: AbortSignal,
+  ): Promise<void>;
 }
 
 const DEFAULT_TIMEOUT_MS = 10_000;
@@ -148,6 +165,7 @@ export class ChatwootClient implements ChatwootApi {
       identifier: string;
       name: string;
       additionalAttributes?: Record<string, string | undefined>;
+      avatarUrl?: string;
     },
     signal?: AbortSignal,
   ): Promise<ChatwootContact> {
@@ -161,6 +179,7 @@ export class ChatwootClient implements ChatwootApi {
           identifier: params.identifier,
           name: params.name,
           additional_attributes: params.additionalAttributes,
+          avatar_url: params.avatarUrl,
         },
         signal,
       ),
@@ -223,13 +242,35 @@ export class ChatwootClient implements ChatwootApi {
   async createTextMessage(
     conversationId: number,
     content: string,
-    opts: { sourceId?: string } = {},
+    opts: { sourceId?: string; inReplyTo?: number } = {},
     signal?: AbortSignal,
   ): Promise<ChatwootMessage> {
     return this.request<ChatwootMessage>(
       `/conversations/${conversationId}/messages`,
-      this.json('POST', { content, message_type: 'incoming', source_id: opts.sourceId }, signal),
+      this.json(
+        'POST',
+        {
+          content,
+          message_type: 'incoming',
+          source_id: opts.sourceId,
+          content_attributes: replyTo(opts.inReplyTo),
+        },
+        signal,
+      ),
     );
+  }
+
+  async listMessages(
+    conversationId: number,
+    opts: { before?: number } = {},
+    signal?: AbortSignal,
+  ): Promise<ChatwootMessage[]> {
+    const query = opts.before === undefined ? '' : `?before=${opts.before}`;
+    const res = await this.request<{ payload?: ChatwootMessage[] }>(
+      `/conversations/${conversationId}/messages${query}`,
+      { signal },
+    );
+    return res.payload ?? [];
   }
 
   async markMessageFailed(conversationId: number, messageId: number, reason: string) {
@@ -239,10 +280,24 @@ export class ChatwootClient implements ChatwootApi {
     );
   }
 
-  async createPrivateNote(conversationId: number, content: string) {
+  async createPrivateNote(
+    conversationId: number,
+    content: string,
+    opts: { inReplyTo?: number } = {},
+    signal?: AbortSignal,
+  ) {
     await this.request(
       `/conversations/${conversationId}/messages`,
-      this.json('POST', { content, message_type: 'outgoing', private: true }),
+      this.json(
+        'POST',
+        {
+          content,
+          message_type: 'outgoing',
+          private: true,
+          content_attributes: replyTo(opts.inReplyTo),
+        },
+        signal,
+      ),
     );
   }
 
@@ -310,4 +365,9 @@ export class ChatwootClient implements ChatwootApi {
       });
     }
   }
+}
+
+/** VERIFIED.md: `content_attributes.in_reply_to` is kept for incoming messages and private notes. */
+function replyTo(id: number | undefined): { in_reply_to: number } | undefined {
+  return id === undefined ? undefined : { in_reply_to: id };
 }

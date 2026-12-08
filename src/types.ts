@@ -53,6 +53,15 @@ export interface IncomingMessage {
 /** Result of normalizing one MAX update. */
 export type InboundEvent =
   | { kind: 'message'; message: IncomingMessage }
+  /**
+   * D7: the user edited a message. `message.text` is the new text (attachments are not
+   * re-relayed, so `attachments` is empty); `editedAt` is the update `timestamp` (ms).
+   */
+  | { kind: 'edit'; message: IncomingMessage; editedAt: number }
+  /** D7: the user deleted the message `mid` (`message_removed`). */
+  | { kind: 'delete'; mid: string; userId: string; chatId: string }
+  /** D10: the user stopped or (re)started the bot; the agent gets a private note. */
+  | { kind: 'bot_started' | 'bot_stopped'; userId: string; timestamp: number }
   /** Nothing to do (other chat types, bots, recognized-but-later update types). Debug log, ACK. */
   | { kind: 'ignored'; updateType: string; reason: string }
   /** Cannot be processed and a retry will not help (e.g. `message_created` without `message`). Warn log, ACK. */
@@ -72,9 +81,29 @@ export interface OutgoingMessage {
   attachments: NormalizedAttachment[];
 }
 
-/** Result of normalizing one Chatwoot webhook event. M6/M7 add their own kinds here. */
+/** D7: an agent deleted their message in Chatwoot; delete its MAX copies. */
+export interface OutgoingDelete {
+  /** Chatwoot message id: key of the stored MAX mids and of the dedup record. */
+  messageId: number;
+  conversationId: number;
+  /** MAX user id (digits only) from `contact_inbox.source_id`: the per-recipient queue key. */
+  userId: string;
+}
+
+/** D10: the customer's agent-side «typing» (`conversation_typing_on`) to show in MAX. */
+export interface OutgoingTyping {
+  /** MAX user id (digits only) from `contact_inbox.source_id`: the throttle key. */
+  userId: string;
+  /** `max_chat_id` of the contact when the payload carries it (unverified live). */
+  chatIdHint?: string;
+}
+
+/** Result of normalizing one Chatwoot webhook event. */
 export type OutboundEvent =
   | { kind: 'message'; message: OutgoingMessage }
+  | { kind: 'delete'; delete: OutgoingDelete }
+  /** D10: the agent is typing (best-effort, never queued). */
+  | { kind: 'typing'; typing: OutgoingTyping }
   /** Not ours to relay (other events, private notes, incoming, other inbox, forms). Debug log. */
   | { kind: 'ignored'; event: string; reason: string }
   /** Should be relayed but cannot be (no valid recipient, malformed). Warn log, nothing sent. */

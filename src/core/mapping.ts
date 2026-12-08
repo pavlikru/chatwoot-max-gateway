@@ -22,7 +22,8 @@ export function contactName(m: IncomingMessage): string {
 
 /**
  * D5: the contact with identifier `max:<user_id>`, created if missing, and bound to our inbox.
- * Search is a substring match, so only an exact identifier counts.
+ * Search is a substring match, so only an exact identifier counts. `avatarUrl` is called only
+ * when the contact is about to be created (D10) and must not throw.
  */
 export async function resolveContact(
   api: MappingApi,
@@ -30,15 +31,15 @@ export async function resolveContact(
   m: IncomingMessage,
   logger: Logger,
   signal?: AbortSignal,
+  avatarUrl?: () => Promise<string | undefined>,
 ): Promise<ChatwootContact> {
   const identifier = contactIdentifier(m.userId);
-  // shortcut: only the first search page is checked; fine while no other identifier contains this one 15+ times.
-  const find = async (): Promise<ChatwootContact | undefined> =>
-    (await api.searchContacts(identifier, signal)).find((c) => c.identifier === identifier);
+  const find = () => findContact(api, m.userId, signal);
 
   let contact = await find();
   if (!contact) {
     try {
+      const avatar = await avatarUrl?.();
       const created = await api.createContact(
         {
           sourceId: m.userId,
@@ -49,6 +50,7 @@ export async function resolveContact(
             max_chat_id: m.chatId,
             max_username: m.username,
           },
+          avatarUrl: avatar,
         },
         signal,
       );
@@ -70,6 +72,37 @@ export async function resolveContact(
   return contact;
 }
 
+/** D5: the contact with identifier exactly `max:<user_id>`, if any. Creates nothing. */
+export async function findContact(
+  api: Pick<ChatwootApi, 'searchContacts'>,
+  userId: string,
+  signal?: AbortSignal,
+): Promise<ChatwootContact | undefined> {
+  const identifier = contactIdentifier(userId);
+  // shortcut: only the first search page is checked; fine while no other identifier contains this one 15+ times.
+  return (await api.searchContacts(identifier, signal)).find((c) => c.identifier === identifier);
+}
+
+/** D5: the contact's most recent conversation in our inbox, in any status. Creates nothing. */
+export async function findConversation(
+  api: Pick<ChatwootApi, 'listContactConversations'>,
+  inboxId: number,
+  contactId: number,
+  signal?: AbortSignal,
+): Promise<ChatwootConversation | undefined> {
+  const ours = (await api.listContactConversations(contactId, signal)).filter(
+    (c) => c.inbox_id === inboxId,
+  );
+  const recency = (c: ChatwootConversation): number => c.last_activity_at ?? c.created_at ?? 0;
+  return ours.reduce<ChatwootConversation | undefined>(
+    (best, c) =>
+      !best || recency(c) > recency(best) || (recency(c) === recency(best) && c.id > best.id)
+        ? c
+        : best,
+    undefined,
+  );
+}
+
 /** D5: one conversation per contact in our inbox — the most recent one in any status. */
 export async function resolveConversation(
   api: MappingApi,
@@ -79,17 +112,7 @@ export async function resolveConversation(
   logger: Logger,
   signal?: AbortSignal,
 ): Promise<ChatwootConversation> {
-  const ours = (await api.listContactConversations(contactId, signal)).filter(
-    (c) => c.inbox_id === inboxId,
-  );
-  const recency = (c: ChatwootConversation): number => c.last_activity_at ?? c.created_at ?? 0;
-  const latest = ours.reduce<ChatwootConversation | undefined>(
-    (best, c) =>
-      !best || recency(c) > recency(best) || (recency(c) === recency(best) && c.id > best.id)
-        ? c
-        : best,
-    undefined,
-  );
+  const latest = await findConversation(api, inboxId, contactId, signal);
   if (latest) return latest;
 
   const created = await api.createConversation({ sourceId: userId, contactId }, signal);

@@ -138,7 +138,7 @@ describe('normalizeUpdate: message_created', () => {
 describe('normalizeUpdate: skipped', () => {
   const kindOf = (u: unknown, bot?: string) => {
     const e = normalizeUpdate(u, bot);
-    return e.kind === 'message' ? 'message' : `${e.kind}: ${e.reason}`;
+    return 'reason' in e ? `${e.kind}: ${e.reason}` : e.kind;
   };
 
   it('message_created without message is unprocessable', () => {
@@ -169,17 +169,100 @@ describe('normalizeUpdate: skipped', () => {
     expect(kindOf(u, BOT)).toBe('ignored: empty message');
   });
 
-  it.each(['message_edited', 'message_removed', 'bot_started', 'bot_stopped', 'dialog_removed'])(
-    '%s is recognized and ignored for now',
-    (name) => {
-      const e = normalizeUpdate(fixture(name), BOT);
-      expect(e).toMatchObject({ kind: 'ignored', updateType: name });
-    },
-  );
+  it('dialog_removed is recognized and ignored', () => {
+    expect(normalizeUpdate(fixture('dialog_removed'), BOT)).toMatchObject({
+      kind: 'ignored',
+      updateType: 'dialog_removed',
+    });
+  });
+
+  it.each([
+    ['bot_started', 1796760230710],
+    ['bot_stopped', 1796760570764],
+  ])('%s → event with the user and the update timestamp (D10)', (name, timestamp) => {
+    expect(normalizeUpdate(fixture(name), BOT)).toEqual({
+      kind: name,
+      userId: '1000001',
+      timestamp,
+    });
+  });
+
+  it('bot_started of the bot itself or of a bot user is ignored', () => {
+    const u = fixture('bot_started');
+    (u.user as { user_id: number }).user_id = Number(BOT);
+    expect(kindOf(u, BOT)).toBe('ignored: a bot');
+    (u.user as { user_id: number; is_bot: boolean }).is_bot = true;
+    (u.user as { user_id: number }).user_id = 1000001;
+    expect(kindOf(u, BOT)).toBe('ignored: a bot');
+  });
 
   it('a malformed subscribed update is unprocessable, without echoing content', () => {
     const e = normalizeUpdate({ update_type: 'message_edited', timestamp: 1, message: 'secret' });
     expect(e).toMatchObject({ kind: 'unprocessable', updateType: 'message_edited' });
     expect(JSON.stringify(e)).not.toContain('secret');
+  });
+});
+
+describe('normalizeUpdate: message_edited / message_removed (D7)', () => {
+  it('an edit carries mid, user, chat, new text and the update timestamp', () => {
+    expect(normalizeUpdate(fixture('message_edited'), BOT)).toEqual({
+      kind: 'edit',
+      editedAt: 1796760518872,
+      message: {
+        mid: 'mid.00000000000000000000000000000001',
+        userId: '1000001',
+        chatId: '3000003',
+        text: 'Привет, исправлено',
+        attachments: [],
+        firstName: 'Иван',
+        lastName: 'Тестов',
+        name: 'Иван Тестов',
+        username: undefined,
+        timestamp: 1796760495170,
+      },
+    });
+  });
+
+  it('an edit to empty text is still an edit; attachments and forwards follow message rules', () => {
+    const u = fixture('message_edited');
+    const m = u.message as { body: Record<string, unknown>; link?: unknown };
+    m.body.text = '';
+    m.body.attachments = [{ type: 'image', payload: { url: 'https://i.invalid/x', token: 't' } }];
+    m.link = { type: 'forward', message: { mid: 'mid.fwd', text: 'исходный' } };
+    const e = normalizeUpdate(u, BOT);
+    expect(e).toMatchObject({
+      kind: 'edit',
+      message: { text: `${FORWARD_PREFIX}\nисходный`, attachments: [] },
+    });
+    m.link = undefined;
+    expect(normalizeUpdate(u, BOT)).toMatchObject({ kind: 'edit', message: { text: '' } });
+  });
+
+  it('edits in non-dialog chats and by bots are ignored', () => {
+    const group = fixture('message_edited');
+    (group.message as { recipient: { chat_type: string } }).recipient.chat_type = 'chat';
+    expect(normalizeUpdate(group, BOT)).toMatchObject({ kind: 'ignored' });
+    const bot = fixture('message_edited');
+    (bot.message as { sender: { is_bot: boolean } }).sender.is_bot = true;
+    expect(normalizeUpdate(bot, BOT)).toMatchObject({ kind: 'ignored', reason: 'sent by a bot' });
+  });
+
+  it('a removal carries mid, user and chat as strings', () => {
+    expect(normalizeUpdate(fixture('message_removed'), BOT)).toEqual({
+      kind: 'delete',
+      mid: 'mid.00000000000000000000000000000001',
+      userId: '1000001',
+      chatId: '3000003',
+    });
+  });
+
+  it("a removal by the bot's own user id is ignored", () => {
+    const u = fixture('message_removed');
+    u.user_id = BOT;
+    expect(normalizeUpdate(u, BOT)).toMatchObject({
+      kind: 'ignored',
+      reason: 'removed by the bot',
+    });
+    expect(normalizeUpdate(u).kind).toBe('delete'); // bot id unknown
   });
 });

@@ -15,6 +15,8 @@ export interface ChatwootContact {
   name?: string;
   identifier?: string | null;
   contact_inboxes?: ChatwootContactInbox[];
+  /** Ours: `max_chat_id` (D5). */
+  additional_attributes?: Record<string, unknown> | null;
 }
 
 export interface ChatwootConversation {
@@ -32,6 +34,8 @@ export interface ChatwootMessage {
   id: number;
   content?: string;
   message_type?: number | string;
+  /** For our incoming messages: the MAX `mid` (VERIFIED.md, «source_id»). */
+  source_id?: string | null;
 }
 
 /** Attachment as it appears in an outbound `message_created` webhook payload. */

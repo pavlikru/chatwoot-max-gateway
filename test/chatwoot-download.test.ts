@@ -122,3 +122,50 @@ describe('ChatwootClient.downloadAttachment', () => {
     expect(await failure(p)).toBe('timeout');
   });
 });
+
+describe('messages API (D7)', () => {
+  const requests: Array<{ url?: string; method?: string; body: string }> = [];
+  beforeEach(() => {
+    requests.length = 0;
+    chatwootHandler = (req, res) => {
+      let body = '';
+      req.setEncoding('utf8');
+      req.on('data', (c: string) => (body += c));
+      req.on('end', () => {
+        requests.push({ url: req.url, method: req.method, body });
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ payload: [{ id: 3, source_id: 'mid.1' }] }));
+      });
+    };
+  });
+
+  it('lists the newest page and the page before an id', async () => {
+    expect(await client.listMessages(5)).toEqual([{ id: 3, source_id: 'mid.1' }]);
+    await client.listMessages(5, { before: 40 });
+    expect(requests.map((r) => r.url)).toEqual([
+      '/api/v1/accounts/1/conversations/5/messages',
+      '/api/v1/accounts/1/conversations/5/messages?before=40',
+    ]);
+  });
+
+  it('sends in_reply_to in content_attributes only when given', async () => {
+    await client.createTextMessage(5, 'x', { sourceId: 'mid.1#edit-2', inReplyTo: 3 });
+    await client.createPrivateNote(5, 'n', { inReplyTo: 3 });
+    await client.createPrivateNote(5, 'n');
+    expect(requests.map((r) => JSON.parse(r.body) as unknown)).toEqual([
+      {
+        content: 'x',
+        message_type: 'incoming',
+        source_id: 'mid.1#edit-2',
+        content_attributes: { in_reply_to: 3 },
+      },
+      {
+        content: 'n',
+        message_type: 'outgoing',
+        private: true,
+        content_attributes: { in_reply_to: 3 },
+      },
+      { content: 'n', message_type: 'outgoing', private: true },
+    ]);
+  });
+});

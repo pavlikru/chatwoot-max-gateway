@@ -10,7 +10,7 @@ import type {
 } from '../types.js';
 import type { DedupStore } from './dedup.js';
 import { KeyedQueue } from './keyed-queue.js';
-import { resolveContact, resolveConversation } from './mapping.js';
+import { findContact, findConversation, resolveContact, resolveConversation } from './mapping.js';
 import { errorInfo } from './retry.js';
 
 /** D6.4: under MAX's 30 s webhook timeout and under PENDING_TTL_MS (60 s), so two handlers never overlap. */
@@ -25,6 +25,23 @@ export const ATTACHMENT_BUDGET_MS = 15_000;
 export const FILE_TIMEOUT_MS = ATTACHMENT_BUDGET_MS;
 /** Multipart create in Chatwoot: longer than the 10 s JSON timeout, still cut by the deadline. */
 export const MULTIPART_TIMEOUT_MS = 60_000;
+
+/** D7: texts the agent sees for a customer's edit or delete. */
+export const EDIT_PREFIX = '✏️ Изменено: ';
+export const EDIT_EMPTY_TEXT = '(без текста)';
+export const DELETE_NOTE = '🗑 Клиент удалил сообщение в MAX';
+export const DELETE_NOTE_NOT_FOUND_SUFFIX = ' (исходное сообщение не найдено)';
+
+/** D10: private notes when the customer stops or (re)starts the bot. */
+export const BOT_STOPPED_NOTE =
+  '⛔ Клиент остановил бота в MAX. Ответы не будут доставлены, пока он снова не запустит бота.';
+export const BOT_STARTED_NOTE = '▶️ Клиент запустил бота в MAX.';
+
+/** D10: `GET /chats/{id}` for the avatar must not hold up the first message longer than this. */
+export const AVATAR_TIMEOUT_MS = 3_000;
+
+/** D7: `source_id` of an edit notice; never the bare mid, so the original stays findable. */
+export const editSourceId = (mid: string, editedAt: number): string => `${mid}#edit-${editedAt}`;
 
 /** D8: kinds downloaded from MAX and relayed as files, with their name in fallback lines. */
 const FILE_KINDS: Partial<Record<AttachmentKind, string>> = {
@@ -54,6 +71,8 @@ export interface InboundDeps {
   dedup: DedupStore;
   inboxId: number;
   logger: Logger;
+  /** D10: `dialog_with_user.avatar_url` of a MAX dialog; may reject, `signal` aborts the call. */
+  avatarUrlFor?: (chatId: string, signal: AbortSignal) => Promise<string | null | undefined>;
 }
 
 export interface InboundPipeline {
@@ -65,15 +84,50 @@ export interface InboundPipeline {
 
 /** MAX → Chatwoot: dedup claim → contact/conversation → `incoming` message with `source_id = mid`. */
 export function createInboundPipeline(deps: InboundDeps): InboundPipeline {
-  const { chatwoot, max, attachmentLimitBytes, dedup, inboxId, logger } = deps;
+  const { chatwoot, max, attachmentLimitBytes, dedup, inboxId, logger, avatarUrlFor } = deps;
   const limitText = `больше ${formatMb(attachmentLimitBytes)} МБ`;
   const queue = new KeyedQueue();
   const chatIds = new Map<string, string>();
 
+  /**
+   * D10: the https avatar URL of the user's dialog, within {@link AVATAR_TIMEOUT_MS} and the event
+   * deadline. Best-effort: any failure is a debug log and no avatar. Never rejects.
+   */
+  async function fetchAvatar(chatId: string, signal: AbortSignal): Promise<string | undefined> {
+    const own = new AbortController();
+    const timer = setTimeout(() => own.abort(new Error('avatar timeout')), AVATAR_TIMEOUT_MS);
+    const limit = AbortSignal.any([signal, own.signal]);
+    try {
+      // Raced, so a client that ignores the signal cannot hold the message up either.
+      const url = await Promise.race([
+        avatarUrlFor!(chatId, limit),
+        new Promise<never>((_, reject) =>
+          limit.addEventListener('abort', () => reject(limit.reason), { once: true }),
+        ),
+      ]);
+      return url && new URL(url).protocol === 'https:' ? url : undefined;
+    } catch (err) {
+      logger.debug({ chatId, err: errorMessage(err) }, 'MAX avatar not available');
+      return undefined;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const contactFor = (m: IncomingMessage, signal: AbortSignal) =>
+    resolveContact(
+      chatwoot,
+      inboxId,
+      m,
+      logger,
+      signal,
+      avatarUrlFor && m.chatId ? () => fetchAvatar(m.chatId!, signal) : undefined,
+    );
+
   async function deliver(m: IncomingMessage, signal: AbortSignal): Promise<void> {
     // Waited in the user's queue past the deadline: the caller already gave up, do not start.
     signal.throwIfAborted();
-    const contact = await resolveContact(chatwoot, inboxId, m, logger, signal);
+    const contact = await contactFor(m, signal);
     const conversation = await resolveConversation(
       chatwoot,
       inboxId,
@@ -199,27 +253,129 @@ export function createInboundPipeline(deps: InboundDeps): InboundPipeline {
     }
   }
 
-  async function handleMessage(m: IncomingMessage, signal: AbortSignal): Promise<void> {
-    const key = `in:${m.mid}`;
+  /**
+   * D7: the Chatwoot message with `source_id === mid` in the newest page of the conversation, or
+   * else in the page before it. Exact match: edit notices (`<mid>#edit-…`) never match.
+   */
+  async function findOriginal(
+    conversationId: number,
+    mid: string,
+    signal: AbortSignal,
+  ): Promise<number | undefined> {
+    const newest = await chatwoot.listMessages(conversationId, {}, signal);
+    const hit = newest.find((x) => x.source_id === mid);
+    if (hit || newest.length === 0) return hit?.id;
+    const before = Math.min(...newest.map((x) => x.id));
+    const older = await chatwoot.listMessages(conversationId, { before }, signal);
+    return older.find((x) => x.source_id === mid)?.id;
+  }
+
+  /** D7: «✏️ Изменено: …» as an incoming reply to the original (contact/conversation as for a message). */
+  async function deliverEdit(m: IncomingMessage, editedAt: number, signal: AbortSignal) {
+    signal.throwIfAborted();
+    const contact = await contactFor(m, signal);
+    const conversation = await resolveConversation(
+      chatwoot,
+      inboxId,
+      contact.id,
+      m.userId,
+      logger,
+      signal,
+    );
+    const original = await findOriginal(conversation.id, m.mid, signal);
+    await chatwoot.createTextMessage(
+      conversation.id,
+      EDIT_PREFIX + (m.text || EDIT_EMPTY_TEXT),
+      { sourceId: editSourceId(m.mid, editedAt), inReplyTo: original },
+      signal,
+    );
+    if (conversation.status === 'resolved' && !conversation.muted) {
+      await reopenIfStillResolved(conversation.id, signal);
+    }
+    logger.info(
+      {
+        conversationId: conversation.id,
+        maxUserId: m.userId,
+        originalFound: original !== undefined,
+      },
+      'relayed MAX edit -> Chatwoot',
+    );
+  }
+
+  /** D7: private note on the original; nothing is created for an unknown user. */
+  async function deliverDelete(mid: string, userId: string, chatId: string, signal: AbortSignal) {
+    signal.throwIfAborted();
+    const contact = await findContact(chatwoot, userId, signal);
+    const knownChatId = contact?.additional_attributes?.max_chat_id;
+    if (typeof knownChatId === 'string' && chatId && knownChatId !== chatId) {
+      logger.debug({ maxUserId: userId }, 'MAX delete from another chat skipped');
+      return;
+    }
+    const conversation = contact && (await findConversation(chatwoot, inboxId, contact.id, signal));
+    if (!conversation) {
+      logger.debug({ maxUserId: userId }, 'MAX delete for an unknown conversation skipped');
+      return;
+    }
+    const original = await findOriginal(conversation.id, mid, signal);
+    await chatwoot.createPrivateNote(
+      conversation.id,
+      original === undefined ? DELETE_NOTE + DELETE_NOTE_NOT_FOUND_SUFFIX : DELETE_NOTE,
+      { inReplyTo: original },
+      signal,
+    );
+    logger.info(
+      { conversationId: conversation.id, maxUserId: userId, originalFound: original !== undefined },
+      'relayed MAX delete -> Chatwoot',
+    );
+  }
+
+  /** D10: private note «client stopped/started the bot»; nothing is created for an unknown user. */
+  async function deliverBotNote(userId: string, note: string, signal: AbortSignal) {
+    signal.throwIfAborted();
+    const contact = await findContact(chatwoot, userId, signal);
+    const conversation = contact && (await findConversation(chatwoot, inboxId, contact.id, signal));
+    if (!conversation) {
+      logger.debug(
+        { maxUserId: userId },
+        'MAX bot state change for an unknown conversation skipped',
+      );
+      return;
+    }
+    await chatwoot.createPrivateNote(conversation.id, note, {}, signal);
+    logger.info(
+      { conversationId: conversation.id, maxUserId: userId },
+      'relayed MAX bot state -> Chatwoot',
+    );
+  }
+
+  /**
+   * D6: dedup claim → the user's queue (abandoned if still queued at the deadline) → commit, or
+   * release and rethrow so MAX retries.
+   */
+  async function runEvent(
+    key: string,
+    userId: string,
+    signal: AbortSignal,
+    work: () => Promise<void>,
+  ): Promise<void> {
     // Claim outside the queue, so a redelivery is answered at once.
     const claim = await dedup.claim(key);
     if (claim === 'done') {
-      logger.debug({ maxUserId: m.userId }, 'duplicate MAX message ignored');
+      logger.debug({ maxUserId: userId }, 'duplicate MAX message ignored');
       return;
     }
     if (claim === 'pending') {
-      logger.info({ maxUserId: m.userId }, 'MAX message is still being delivered; retry later');
+      logger.info({ maxUserId: userId }, 'MAX message is still being delivered; retry later');
       throw new DeliveryPendingError('first delivery still in flight');
     }
-    if (m.chatId) chatIds.set(m.userId, m.chatId);
     try {
       let started = false;
-      const run = queue.run(m.userId, () => {
+      const run = queue.run(userId, () => {
         started = true;
-        return deliver(m, signal);
+        return work();
       });
       run.catch(() => undefined); // may lose the race below; its outcome is then irrelevant
-      // Still queued at the deadline → give up now (deliver will not start). Once started,
+      // Still queued at the deadline → give up now (work will not start). Once started,
       // the aborted Chatwoot calls end it, so a completed write is never reported as failed.
       const queuedTooLong = new Promise<never>((_, reject) =>
         signal.addEventListener(
@@ -237,7 +393,7 @@ export function createInboundPipeline(deps: InboundDeps): InboundPipeline {
         .catch((releaseErr: unknown) =>
           logger.error({ err: errorMessage(releaseErr) }, 'failed to release dedup key'),
         );
-      logger.error({ maxUserId: m.userId, err: errorMessage(err) }, 'MAX -> Chatwoot failed');
+      logger.error({ maxUserId: userId, err: errorMessage(err) }, 'MAX -> Chatwoot failed');
       throw err;
     }
     // The message is in Chatwoot: a failed commit may cost a later duplicate, never a loss.
@@ -248,21 +404,59 @@ export function createInboundPipeline(deps: InboundDeps): InboundPipeline {
       );
   }
 
+  /** D6.4: the whole event, queue wait included, within {@link EVENT_DEADLINE_MS}. */
+  async function withDeadline(run: (signal: AbortSignal) => Promise<void>): Promise<void> {
+    const deadline = new AbortController();
+    const timer = setTimeout(
+      () => deadline.abort(new DeadlineExceededError('event deadline exceeded')),
+      EVENT_DEADLINE_MS,
+    );
+    try {
+      await run(deadline.signal);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   return {
     async handle(event) {
       switch (event.kind) {
         case 'message': {
-          const deadline = new AbortController();
-          const timer = setTimeout(
-            () => deadline.abort(new DeadlineExceededError('event deadline exceeded')),
-            EVENT_DEADLINE_MS,
+          const m = event.message;
+          return withDeadline((signal) =>
+            runEvent(`in:${m.mid}`, m.userId, signal, () => {
+              if (m.chatId) chatIds.set(m.userId, m.chatId);
+              return deliver(m, signal);
+            }),
           );
-          try {
-            return await handleMessage(event.message, deadline.signal);
-          } finally {
-            clearTimeout(timer);
-          }
         }
+        case 'edit': {
+          const m = event.message;
+          return withDeadline((signal) =>
+            runEvent(`edit:${m.mid}:${event.editedAt}`, m.userId, signal, () => {
+              if (m.chatId) chatIds.set(m.userId, m.chatId);
+              return deliverEdit(m, event.editedAt, signal);
+            }),
+          );
+        }
+        case 'delete':
+          return withDeadline((signal) =>
+            runEvent(`del:${event.mid}`, event.userId, signal, () =>
+              deliverDelete(event.mid, event.userId, event.chatId, signal),
+            ),
+          );
+        case 'bot_stopped':
+          return withDeadline((signal) =>
+            runEvent(`stop:${event.userId}:${event.timestamp}`, event.userId, signal, () =>
+              deliverBotNote(event.userId, BOT_STOPPED_NOTE, signal),
+            ),
+          );
+        case 'bot_started':
+          return withDeadline((signal) =>
+            runEvent(`start:${event.userId}:${event.timestamp}`, event.userId, signal, () =>
+              deliverBotNote(event.userId, BOT_STARTED_NOTE, signal),
+            ),
+          );
         case 'ignored':
           logger.debug(
             { updateType: event.updateType, reason: event.reason },

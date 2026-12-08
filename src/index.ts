@@ -45,6 +45,8 @@ async function main(): Promise<void> {
     dedup,
     inboxId: config.chatwootInboxId,
     logger,
+    avatarUrlFor: async (chatId, signal) =>
+      (await max.getChat(chatId, signal)).dialog_with_user?.avatar_url,
   });
   const onMaxUpdate = (raw: unknown): Promise<void> =>
     track(inbound.handle(normalizeUpdate(raw, botUserId)));

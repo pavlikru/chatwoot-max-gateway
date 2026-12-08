@@ -7,9 +7,11 @@ import { DownloadError } from '../../src/util/download.js';
 export const silentLogger = pino({ level: 'silent' });
 
 interface StoredMessage {
+  id: number;
   conversationId: number;
   content: string;
   sourceId?: string;
+  inReplyTo?: number;
   files?: Array<{ filename: string; mimeType: string; size: number }>;
 }
 
@@ -55,8 +57,17 @@ export class FakeChatwoot implements ChatwootApi {
     return this.contacts.filter((c) => c.identifier?.includes(query) || c.name?.includes(query));
   }
 
+  /** `avatarUrl` of every successful create, in order. */
+  createdAvatars: Array<string | undefined> = [];
+
   async createContact(
-    p: { sourceId: string; identifier: string; name: string },
+    p: {
+      sourceId: string;
+      identifier: string;
+      name: string;
+      additionalAttributes?: Record<string, string | undefined>;
+      avatarUrl?: string;
+    },
     signal?: AbortSignal,
   ) {
     await this.step('createContact', signal);
@@ -68,8 +79,10 @@ export class FakeChatwoot implements ChatwootApi {
       name: p.name,
       identifier: p.identifier,
       contact_inboxes: [{ source_id: p.sourceId, inbox: { id: this.inboxId } }],
+      additional_attributes: p.additionalAttributes,
     };
     this.contacts.push(contact);
+    this.createdAvatars.push(p.avatarUrl);
     return contact;
   }
 
@@ -117,14 +130,32 @@ export class FakeChatwoot implements ChatwootApi {
   async createTextMessage(
     conversationId: number,
     content: string,
-    opts: { sourceId?: string } = {},
+    opts: { sourceId?: string; inReplyTo?: number } = {},
     signal?: AbortSignal,
   ) {
     await this.step('createTextMessage', signal);
-    this.messages.push({ conversationId, content, sourceId: opts.sourceId });
+    const id = this.nextId++;
+    this.messages.push({
+      id,
+      conversationId,
+      content,
+      sourceId: opts.sourceId,
+      inReplyTo: opts.inReplyTo,
+    });
     const c = this.conversations.find((x) => x.id === conversationId);
     if (c && c.status === 'resolved' && this.reopensOnIncoming) c.status = 'open';
-    return { id: this.nextId++ };
+    return { id };
+  }
+
+  /** Chatwoot paging: the 20 newest (optionally older than `before`), ascending. Notes excluded. */
+  async listMessages(conversationId: number, opts: { before?: number } = {}, signal?: AbortSignal) {
+    await this.step('listMessages', signal);
+    const before = opts.before;
+    return this.messages
+      .filter((m) => m.conversationId === conversationId && (before === undefined || m.id < before))
+      .sort((a, b) => a.id - b.id)
+      .slice(-20)
+      .map((m) => ({ id: m.id, content: m.content, source_id: m.sourceId ?? null }));
   }
 
   async createMessageWithAttachments(
@@ -135,7 +166,9 @@ export class FakeChatwoot implements ChatwootApi {
     signal?: AbortSignal,
   ) {
     await this.step('createMessageWithAttachments', signal);
+    const id = this.nextId++;
     this.messages.push({
+      id,
       conversationId,
       content,
       sourceId: opts.sourceId,
@@ -145,7 +178,7 @@ export class FakeChatwoot implements ChatwootApi {
         size: f.bytes.byteLength,
       })),
     });
-    return { id: this.nextId++ };
+    return { id };
   }
 
   /** Files served by `downloadAttachment`, by URL; a missing URL answers 404. */
@@ -163,15 +196,20 @@ export class FakeChatwoot implements ChatwootApi {
 
   /** `failed` marks: conversation, message id, reason. */
   failedMarks: Array<{ conversationId: number; messageId: number; reason: string }> = [];
-  notes: Array<{ conversationId: number; content: string }> = [];
+  notes: Array<{ conversationId: number; content: string; inReplyTo?: number }> = [];
 
   async markMessageFailed(conversationId: number, messageId: number, reason: string) {
     await this.step('markMessageFailed');
     this.failedMarks.push({ conversationId, messageId, reason });
   }
 
-  async createPrivateNote(conversationId: number, content: string) {
-    await this.step('createPrivateNote');
-    this.notes.push({ conversationId, content });
+  async createPrivateNote(
+    conversationId: number,
+    content: string,
+    opts: { inReplyTo?: number } = {},
+    signal?: AbortSignal,
+  ) {
+    await this.step('createPrivateNote', signal);
+    this.notes.push({ conversationId, content, inReplyTo: opts.inReplyTo });
   }
 }

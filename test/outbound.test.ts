@@ -3,8 +3,12 @@ import { pino } from 'pino';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { InMemoryDedupStore } from '../src/core/dedup.js';
 import {
+  DELETE_FAILED_PREFIX,
+  DELETE_FAILURE_REASONS,
+  DELETE_NO_MAPPING,
   FAILURE_REASONS,
   MAX_TEXT_LENGTH,
+  TYPING_THROTTLE_MS,
   createOutboundPipeline,
   padQuotes,
   planMessages,
@@ -62,6 +66,28 @@ class FakeMax {
     return type === 'video' || type === 'audio' ? { url, token: `${type}-token` } : { url };
   }
 
+  /** MAX deletes: each call takes the next outcome of `deleteScript` (none → success). */
+  deleteCalls: Array<{ mid: string; at: number }> = [];
+  deleted: string[] = [];
+  deleteScript: Outcome[] = [];
+
+  async deleteMessage(mid: string) {
+    this.deleteCalls.push({ mid, at: Date.now() });
+    const next = this.deleteScript.shift();
+    if (next instanceof Error) throw next;
+    if (next) await next();
+    this.deleted.push(mid);
+  }
+
+  /** `typing_on` calls; `actionOutcome` (when set) runs first and may throw or hang. */
+  actions: Array<{ chatId: string; action: string }> = [];
+  actionOutcome?: () => Promise<void>;
+
+  async sendAction(chatId: string, action: string) {
+    this.actions.push({ chatId, action });
+    await this.actionOutcome?.();
+  }
+
   async uploadFile(url: string, file: { data: Buffer; filename: string; contentType?: string }) {
     const type = url.split('/').pop() ?? '';
     this.uploads.push({ type, filename: file.filename, contentType: file.contentType });
@@ -100,15 +126,17 @@ function setup() {
   const chatwoot = new FakeChatwoot();
   const dedup = new InMemoryDedupStore();
   const stop = new AbortController();
+  const chatIds = new Map<string, string>();
   const pipeline = createOutboundPipeline({
     max,
     chatwoot,
     attachmentLimitBytes: LIMIT,
     dedup,
+    chatIdFor: (userId) => chatIds.get(userId),
     logger,
     signal: stop.signal,
   });
-  return { max, chatwoot, dedup, stop, pipeline, logs };
+  return { max, chatwoot, dedup, stop, pipeline, logs, chatIds };
 }
 
 /** Run `handle` to completion under fake timers. */
@@ -553,5 +581,207 @@ describe('planMessages', () => {
       [null, ['audio']],
       [null, ['file']],
     ]);
+  });
+});
+
+describe('operator delete (D7)', () => {
+  const del = (messageId: number): OutboundEvent => ({
+    kind: 'delete',
+    delete: { messageId, conversationId: 12, userId: USER },
+  });
+  const storeMids = (f: ReturnType<typeof setup>, id: number, mids: string[]) =>
+    f.dedup.set(sentMidsKey(id), JSON.stringify(mids), 60_000);
+
+  it('deletes every stored mid in order, marks each del:<mid> done, no note', async () => {
+    const f = setup();
+    await storeMids(f, 1, ['mid.a', 'mid.b']);
+    await f.pipeline.handle(del(1));
+    expect(f.max.deleted).toEqual(['mid.a', 'mid.b']);
+    expect(f.chatwoot.notes).toEqual([]);
+    expect(await f.dedup.claim('outdel:1')).toBe('done');
+    expect(await f.dedup.claim('del:mid.a')).toBe('done');
+    expect(await f.dedup.claim('del:mid.b')).toBe('done');
+    expect(f.logs.join('')).toContain('deleted in MAX');
+  });
+
+  it('no stored mids → private note, nothing deleted', async () => {
+    const f = setup();
+    await f.pipeline.handle(del(1));
+    expect(f.max.deleteCalls).toEqual([]);
+    expect(f.chatwoot.notes).toEqual([
+      { conversationId: 12, content: DELETE_FAILED_PREFIX + DELETE_NO_MAPPING },
+    ]);
+  });
+
+  it('MAX 403 chat.denied → no retry, note with the reason, both keys released', async () => {
+    const f = setup();
+    await storeMids(f, 1, ['mid.a']);
+    f.max.deleteScript.push(apiError(403, 'chat.denied'));
+    await f.pipeline.handle(del(1));
+    expect(f.max.deleteCalls).toHaveLength(1);
+    expect(f.chatwoot.notes.map((n) => n.content)).toEqual([
+      '⚠️ Не удалось удалить сообщение в MAX: клиент остановил бота',
+    ]);
+    expect(await f.dedup.claim('del:mid.a')).toBe('owned'); // echo guard released
+    expect(await f.dedup.claim('outdel:1')).toBe('owned');
+  });
+
+  it('retries a 5xx on the standard schedule, then succeeds', async () => {
+    vi.useFakeTimers();
+    const f = setup();
+    await storeMids(f, 1, ['mid.a']);
+    f.max.deleteScript.push(apiError(503), apiError(502));
+    const start = Date.now();
+    await settle(f.pipeline.handle(del(1)));
+    expect(f.max.deleteCalls.map((c) => c.at - start)).toEqual([0, 1000, 3000]);
+    expect(f.max.deleted).toEqual(['mid.a']);
+    expect(f.chatwoot.notes).toEqual([]);
+  });
+
+  it('partial: stops at the first failure and says how many were deleted', async () => {
+    const f = setup();
+    await storeMids(f, 1, ['mid.a', 'mid.b', 'mid.c']);
+    f.max.deleteScript.push(async () => undefined, apiError(400, 'not.found'));
+    await f.pipeline.handle(del(1));
+    expect(f.max.deleted).toEqual(['mid.a']);
+    expect(f.max.deleteCalls.map((c) => c.mid)).toEqual(['mid.a', 'mid.b']);
+    expect(f.chatwoot.notes.map((n) => n.content)).toEqual([
+      '⚠️ Не удалось удалить сообщение в MAX: удалено частично (1 из 3). MAX отклонил запрос (not.found)',
+    ]);
+    expect(await f.dedup.claim('del:mid.a')).toBe('done');
+    expect(await f.dedup.claim('del:mid.b')).toBe('owned');
+  });
+
+  it('waits behind a still-running send of the same message, then deletes what it sent', async () => {
+    const f = setup();
+    let release!: () => void;
+    f.max.on(USER, () => new Promise<void>((r) => (release = r)));
+    const send = f.pipeline.handle(message(1));
+    const remove = f.pipeline.handle(del(1));
+    await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(f.max.deleteCalls).toEqual([]);
+    release();
+    await Promise.all([send, remove]);
+    expect(f.max.deleted).toEqual(['mid.1']);
+    expect(f.chatwoot.notes).toEqual([]);
+  });
+
+  it('a redelivered delete webhook is handled once', async () => {
+    const f = setup();
+    await storeMids(f, 1, ['mid.a']);
+    await Promise.all([f.pipeline.handle(del(1)), f.pipeline.handle(del(1))]);
+    await f.pipeline.handle(del(1));
+    expect(f.max.deleteCalls).toHaveLength(1);
+  });
+
+  it('shutdown during a retry wait → stops and notes the shutdown reason', async () => {
+    vi.useFakeTimers();
+    const f = setup();
+    await storeMids(f, 1, ['mid.a']);
+    f.max.deleteScript.push(apiError(503));
+    const run = f.pipeline.handle(del(1));
+    await vi.advanceTimersByTimeAsync(10);
+    f.stop.abort(new Error('gateway shutting down'));
+    await vi.advanceTimersByTimeAsync(10);
+    await run;
+    expect(f.max.deleteCalls).toHaveLength(1);
+    expect(f.chatwoot.notes.map((n) => n.content)).toEqual([
+      DELETE_FAILED_PREFIX + DELETE_FAILURE_REASONS.shutdown,
+    ]);
+  });
+
+  it.each([
+    [apiError(429), 'превышен лимит запросов MAX'],
+    [apiError(503), 'MAX недоступен'],
+    [apiError(400), 'MAX отклонил запрос (HTTP 400)'],
+    [new Error('boom'), 'ошибка шлюза'],
+  ])('failure %# → «%s»', async (err, reason) => {
+    vi.useFakeTimers();
+    const f = setup();
+    await storeMids(f, 1, ['mid.a']);
+    f.max.deleteScript.push(err, err, err, err, err, err);
+    await settle(f.pipeline.handle(del(1)));
+    expect(f.chatwoot.notes.map((n) => n.content)).toEqual([DELETE_FAILED_PREFIX + reason]);
+  });
+
+  it('a failed note is logged as an error and never thrown', async () => {
+    const f = setup();
+    f.chatwoot.failures.set('createPrivateNote', { status: 500, times: 1 });
+    await expect(f.pipeline.handle(del(1))).resolves.toBeUndefined();
+    expect(f.logs.join('')).toContain('failed to report a failed MAX delete');
+  });
+});
+
+describe('typing indicator (D10)', () => {
+  const typing = (hint?: string): OutboundEvent => ({
+    kind: 'typing',
+    typing: { userId: USER, ...(hint ? { chatIdHint: hint } : {}) },
+  });
+
+  it('sends typing_on to the chat_id mapped from inbound', async () => {
+    const f = setup();
+    f.chatIds.set(USER, '555');
+    await f.pipeline.handle(typing('999'));
+    expect(f.max.actions).toEqual([{ chatId: '555', action: 'typing_on' }]);
+  });
+
+  it('uses the payload hint when nothing is mapped', async () => {
+    const f = setup();
+    await f.pipeline.handle(typing('999'));
+    expect(f.max.actions).toEqual([{ chatId: '999', action: 'typing_on' }]);
+  });
+
+  it('nothing known → skipped, debug only', async () => {
+    const f = setup();
+    await f.pipeline.handle(typing());
+    expect(f.max.actions).toEqual([]);
+    expect(f.logs.join('')).toContain('typing skipped');
+  });
+
+  it('at most one action per user per throttle window', async () => {
+    vi.useFakeTimers();
+    const f = setup();
+    f.chatIds.set(USER, '555');
+    await f.pipeline.handle(typing());
+    await vi.advanceTimersByTimeAsync(TYPING_THROTTLE_MS - 1);
+    await f.pipeline.handle(typing());
+    expect(f.max.actions).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await f.pipeline.handle(typing());
+    expect(f.max.actions).toHaveLength(2);
+  });
+
+  it('the throttle is per user', async () => {
+    const f = setup();
+    f.chatIds.set(USER, '555').set('42', '666');
+    await f.pipeline.handle(typing());
+    await f.pipeline.handle({ kind: 'typing', typing: { userId: '42' } });
+    expect(f.max.actions.map((a) => a.chatId)).toEqual(['555', '666']);
+  });
+
+  it('a failing sendAction neither rejects nor logs above debug; no retry', async () => {
+    const f = setup();
+    f.chatIds.set(USER, '555');
+    f.max.actionOutcome = () => Promise.reject(apiError(503));
+    await expect(f.pipeline.handle(typing())).resolves.toBeUndefined();
+    expect(f.max.actions).toHaveLength(1);
+    const levels = f.logs.map((l) => (JSON.parse(l) as { level: number }).level);
+    expect(levels.length).toBeGreaterThan(0);
+    expect(Math.max(...levels)).toBeLessThanOrEqual(20); // pino debug
+  });
+
+  it('is not queued behind a slow send to the same user', async () => {
+    const f = setup();
+    f.chatIds.set(USER, '555');
+    let release!: () => void;
+    f.max.on(USER, () => new Promise<void>((r) => (release = r)));
+    const send = f.pipeline.handle(message(1));
+    await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+    await f.pipeline.handle(typing());
+    expect(f.max.actions).toHaveLength(1);
+    expect(f.max.sent).toEqual([]);
+    release();
+    await send;
   });
 });

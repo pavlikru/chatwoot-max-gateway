@@ -101,6 +101,7 @@ describe('MAX → Chatwoot files (real fixtures)', () => {
     await f.send(fixture(name));
     expect(f.chatwoot.messages).toEqual([
       {
+        id: expect.any(Number),
         conversationId: f.chatwoot.conversations[0]?.id,
         content: '',
         sourceId: MID,

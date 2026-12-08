@@ -43,7 +43,12 @@ describe('inbound pipeline', () => {
     const { chatwoot, dedup, inbound, send } = setup();
     await send(msg('mid.1'));
     expect(chatwoot.messages).toEqual([
-      { conversationId: chatwoot.conversations[0]?.id, content: 'text mid.1', sourceId: 'mid.1' },
+      {
+        id: expect.any(Number),
+        conversationId: chatwoot.conversations[0]?.id,
+        content: 'text mid.1',
+        sourceId: 'mid.1',
+      },
     ]);
     expect(await dedup.claim('in:mid.1')).toBe('done');
     expect(inbound.chatIdFor('1000001')).toBe('3000003');

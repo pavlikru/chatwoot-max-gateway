@@ -69,7 +69,6 @@ const messageCreatedSchema = z.object({
     })
     .nullish(),
 });
-type MessageCreated = z.infer<typeof messageCreatedSchema>;
 
 /** Message types relayed to MAX: agent replies and Chatwoot auto-replies/greetings. */
 const RELAYED_MESSAGE_TYPES = new Set(['outgoing', 'template']);
@@ -81,8 +80,10 @@ export function normalizeChatwootEvent(body: unknown, inboxId: number): Outbound
   switch (event) {
     case 'message_created':
       return normalizeMessageCreated(body, inboxId);
-    // M6: case 'message_updated' — operator deleted a message (D7).
-    // M7: case 'conversation_typing_on' — typing indicator (D10).
+    case 'message_updated':
+      return normalizeMessageUpdated(body, inboxId);
+    case 'conversation_typing_on':
+      return normalizeTypingOn(body, inboxId);
     default:
       return { kind: 'ignored', event, reason: 'event type not handled' };
   }
@@ -132,7 +133,105 @@ function normalizeMessageCreated(body: unknown, inboxId: number): OutboundEvent 
   };
 }
 
-function extractInboxId(p: MessageCreated): number | undefined {
+/**
+ * D7 [проверить]: an agent deleted their message. Chatwoot sets `content_attributes.deleted`
+ * (top level of the message payload); the object may also arrive JSON-encoded. Everything
+ * else (status changes, including our own `failed`, other attribute edits) is ignored.
+ */
+function normalizeMessageUpdated(body: unknown, inboxId: number): OutboundEvent {
+  const event = 'message_updated';
+  const attrs = (body as { content_attributes?: unknown }).content_attributes;
+  if (!isDeleted(attrs)) return { kind: 'ignored', event, reason: 'not a delete' };
+  // A delete we cannot read is worth a warning: the live payload shape is unverified.
+  const parsed = messageCreatedSchema.safeParse(body);
+  if (!parsed.success) return { kind: 'unprocessable', event, reason: 'malformed payload' };
+  const p = parsed.data;
+  if (p.private === true) return { kind: 'ignored', event, reason: 'private note' };
+  if (extractInboxId(p) !== inboxId) return { kind: 'ignored', event, reason: 'other inbox' };
+  if (!p.message_type || !RELAYED_MESSAGE_TYPES.has(p.message_type)) {
+    return {
+      kind: 'ignored',
+      event,
+      reason: `message_type ${p.message_type?.slice(0, 32) ?? '(none)'}`,
+    };
+  }
+  const messageId = idSchema.safeParse(p.id);
+  const conversationId = idSchema.safeParse(p.conversation?.id);
+  if (!messageId.success || !conversationId.success) {
+    return { kind: 'unprocessable', event, reason: 'missing message or conversation id' };
+  }
+  const userId = extractPeerId(p);
+  if (!userId) return { kind: 'unprocessable', event, reason: 'no valid MAX recipient' };
+  return {
+    kind: 'delete',
+    delete: { messageId: messageId.data, conversationId: conversationId.data, userId },
+  };
+}
+
+function isDeleted(attrs: unknown): boolean {
+  if (typeof attrs === 'string') {
+    try {
+      attrs = JSON.parse(attrs) as unknown;
+    } catch {
+      return false;
+    }
+  }
+  return (
+    typeof attrs === 'object' && attrs !== null && (attrs as { deleted?: unknown }).deleted === true
+  );
+}
+
+/**
+ * Tolerant reading of the typing payload (live shape unverified, D10): the conversation carries
+ * `contact_inbox.source_id`; the contact may sit in `conversation.meta.sender` or in `contact`.
+ * Anything unusable is ignored, never a warning: typing is decoration.
+ */
+const typingSchema = z.object({
+  is_private: z.unknown(),
+  inbox_id: z.number().nullish(),
+  inbox: inboxRef,
+  contact: z.object({ additional_attributes: z.unknown() }).nullish(),
+  conversation: z
+    .object({
+      inbox_id: z.number().nullish(),
+      inbox: inboxRef,
+      contact_inbox: z.object({ source_id: z.unknown() }).nullish(),
+      meta: z
+        .object({ sender: z.object({ additional_attributes: z.unknown() }).nullish() })
+        .nullish(),
+    })
+    .nullish(),
+});
+
+function normalizeTypingOn(body: unknown, inboxId: number): OutboundEvent {
+  const event = 'conversation_typing_on';
+  const parsed = typingSchema.safeParse(body);
+  if (!parsed.success) return { kind: 'ignored', event, reason: 'malformed payload' };
+  const p = parsed.data;
+  if (p.is_private === true) return { kind: 'ignored', event, reason: 'private note typing' };
+  if (extractInboxId(p) !== inboxId) return { kind: 'ignored', event, reason: 'other inbox' };
+  const userId = extractPeerId(p);
+  if (!userId) return { kind: 'ignored', event, reason: 'no valid MAX recipient' };
+  const chatIdHint = [
+    p.conversation?.meta?.sender?.additional_attributes,
+    p.contact?.additional_attributes,
+  ]
+    .map(chatIdOf)
+    .find((id) => id !== undefined);
+  return { kind: 'typing', typing: { userId, ...(chatIdHint ? { chatIdHint } : {}) } };
+}
+
+/** `max_chat_id` of a contact's `additional_attributes`: a string of digits only. */
+function chatIdOf(attrs: unknown): string | undefined {
+  const id = (attrs as { max_chat_id?: unknown } | null | undefined)?.max_chat_id;
+  return typeof id === 'string' && /^\d{1,20}$/.test(id) ? id : undefined;
+}
+
+function extractInboxId(p: {
+  inbox_id?: number | null;
+  inbox?: { id?: number | null } | null;
+  conversation?: { inbox_id?: number | null; inbox?: { id?: number | null } | null } | null;
+}): number | undefined {
   return (
     p.inbox?.id ?? p.inbox_id ?? p.conversation?.inbox_id ?? p.conversation?.inbox?.id ?? undefined
   );

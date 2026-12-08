@@ -98,7 +98,7 @@ export interface MaxClient {
   ): Promise<{ mid: string }>;
   deleteMessage(mid: string): Promise<void>;
   sendAction(chatId: string, action: SenderAction): Promise<void>;
-  getChat(chatId: string): Promise<MaxChat>;
+  getChat(chatId: string, signal?: AbortSignal): Promise<MaxChat>;
   getVideo(videoToken: string): Promise<MaxVideoDetails>;
   getUploadUrl(type: UploadType, signal?: AbortSignal): Promise<{ url: string; token?: string }>;
   uploadFile(
@@ -267,8 +267,8 @@ export function createMaxClient(opts: MaxClientOptions): MaxClient {
     sendAction: (chatId, action) =>
       ok(call('POST', `/chats/${encodeURIComponent(chatId)}/actions`, { body: { action } })),
 
-    async getChat(chatId) {
-      const raw = await call('GET', `/chats/${encodeURIComponent(chatId)}`);
+    async getChat(chatId, signal) {
+      const raw = await call('GET', `/chats/${encodeURIComponent(chatId)}`, { signal });
       return parseOrThrow(chatSchema, raw, 'GET /chats/{id}');
     },
 

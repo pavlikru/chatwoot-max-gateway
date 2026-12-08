@@ -30,12 +30,28 @@ function normalize(update: MaxUpdate, botUserId?: string): InboundEvent {
     reason,
   });
 
-  if (update.update_type !== 'message_created') {
-    // message_edited/removed → M6, bot_started/stopped → M7.
-    return ignored('not handled yet');
+  switch (update.update_type) {
+    case 'message_created':
+    case 'message_edited':
+      break;
+    case 'message_removed':
+      // MAX may report the bot's own deletes; ours are also guarded by the `del:<mid>` key (D7).
+      if (update.user_id === botUserId) return ignored('removed by the bot');
+      return {
+        kind: 'delete',
+        mid: update.message_id,
+        userId: update.user_id,
+        chatId: update.chat_id,
+      };
+    case 'bot_started':
+    case 'bot_stopped':
+      if (update.user.user_id === botUserId || update.user.is_bot) return ignored('a bot');
+      return { kind: update.update_type, userId: update.user.user_id, timestamp: update.timestamp };
+    default:
+      return ignored('not handled');
   }
   const message = update.message;
-  if (!message) return unprocessable('message_created without message');
+  if (!message) return unprocessable(`${updateType} without message`);
   if (message.recipient.chat_type !== 'dialog')
     return ignored(`chat_type ${message.recipient.chat_type}`);
   const sender = message.sender;
@@ -59,23 +75,28 @@ function normalize(update: MaxUpdate, botUserId?: string): InboundEvent {
   if (bodyText.trim()) parts.push(bodyText);
 
   const text = parts.join('\n');
-  if (!text && attachments.length === 0) return ignored('empty message');
-
-  return {
-    kind: 'message',
-    message: {
-      mid: message.body.mid,
-      userId: sender.user_id,
-      chatId: message.recipient.chat_id ?? undefined,
-      text,
-      attachments,
-      firstName: sender.first_name || undefined,
-      lastName: sender.last_name || undefined,
-      name: sender.name || undefined,
-      username: sender.username || undefined,
-      timestamp: message.timestamp,
-    },
+  const normalized = {
+    mid: message.body.mid,
+    userId: sender.user_id,
+    chatId: message.recipient.chat_id ?? undefined,
+    text,
+    attachments,
+    firstName: sender.first_name || undefined,
+    lastName: sender.last_name || undefined,
+    name: sender.name || undefined,
+    username: sender.username || undefined,
+    timestamp: message.timestamp,
   };
+  if (update.update_type === 'message_edited') {
+    // D7: an edit is relayed even when the new text is empty; attachments are not re-relayed.
+    return {
+      kind: 'edit',
+      message: { ...normalized, attachments: [] },
+      editedAt: update.timestamp,
+    };
+  }
+  if (!text && attachments.length === 0) return ignored('empty message');
+  return { kind: 'message', message: normalized };
 }
 
 /** MAX attachment types with a schema; anything else arriving as `unknown` is a new type. */

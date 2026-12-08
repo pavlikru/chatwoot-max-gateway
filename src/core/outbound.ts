@@ -1,7 +1,13 @@
 import type { ChatwootApi } from '../chatwoot/client.js';
 import type { Logger } from '../logger.js';
 import type { MaxClient, OutAttachment, OutMessage, UploadType } from '../max/client.js';
-import type { NormalizedAttachment, OutboundEvent, OutgoingMessage } from '../types.js';
+import type {
+  NormalizedAttachment,
+  OutboundEvent,
+  OutgoingDelete,
+  OutgoingMessage,
+  OutgoingTyping,
+} from '../types.js';
 import type { ClaimResult, DedupStore } from './dedup.js';
 import { formatMb } from './inbound.js';
 import { KeyedQueue } from './keyed-queue.js';
@@ -37,12 +43,34 @@ export const FAILURE_REASONS = {
 
 export const sentMidsKey = (messageId: number): string => `cwmsg:${messageId}`;
 
+/** D7: private notes when an agent's delete did not reach MAX. */
+export const DELETE_FAILED_PREFIX = '⚠️ Не удалось удалить сообщение в MAX: ';
+/** D7: why an agent's delete did not reach MAX (own wording, shorter than the send reasons). */
+export const DELETE_FAILURE_REASONS = {
+  chatDenied: 'клиент остановил бота',
+  rateLimited: 'превышен лимит запросов MAX',
+  unavailable: 'MAX недоступен',
+  shutdown: 'шлюз остановлен',
+  internal: 'ошибка шлюза',
+} as const;
+
+/** D10: at most one `typing_on` per recipient in this window. */
+export const TYPING_THROTTLE_MS = 4_000;
+
+export const DELETE_NO_MAPPING =
+  'шлюз не помнит это сообщение (перезапуск без Redis или прошло больше 7 дней)';
+
 export interface OutboundDeps {
-  max: Pick<MaxClient, 'sendMessage' | 'getUploadUrl' | 'uploadFile'>;
+  max: Pick<
+    MaxClient,
+    'sendMessage' | 'getUploadUrl' | 'uploadFile' | 'deleteMessage' | 'sendAction'
+  >;
   chatwoot: Pick<ChatwootApi, 'markMessageFailed' | 'createPrivateNote' | 'downloadAttachment'>;
   /** `ATTACHMENT_LIMIT_MB` in bytes. */
   attachmentLimitBytes: number;
   dedup: DedupStore;
+  /** D10: MAX dialog `chat_id` last seen for a user (inbound pipeline). */
+  chatIdFor: (userId: string) => string | undefined;
   logger: Logger;
   /** Aborted near the shutdown deadline: retry waits stop, undelivered messages are marked failed. */
   signal: AbortSignal;
@@ -63,8 +91,9 @@ class DeliveryFailure extends Error {
 
 /** Chatwoot → MAX (D6): per-recipient queue → dedup by message id → send parts with retries. */
 export function createOutboundPipeline(deps: OutboundDeps): OutboundPipeline {
-  const { max, chatwoot, attachmentLimitBytes, dedup, logger, signal } = deps;
+  const { max, chatwoot, attachmentLimitBytes, dedup, chatIdFor, logger, signal } = deps;
   const queue = new KeyedQueue();
+  const lastTyping = new Map<string, number>();
   const limitText = `больше ${formatMb(attachmentLimitBytes)} МБ`;
 
   async function deliver(m: OutgoingMessage): Promise<void> {
@@ -120,6 +149,117 @@ export function createOutboundPipeline(deps: OutboundDeps): OutboundPipeline {
       .commit(key)
       .catch((e: unknown) => logger.warn({ ...ids, ...errorFields(e) }, 'dedup commit failed'));
     logger.info({ ...ids, messages: plan.length }, 'relayed Chatwoot -> MAX');
+  }
+
+  /**
+   * D7: delete the MAX copies of an agent message, in the recipient's queue (after its send).
+   * Stops at the first mid that cannot be deleted. Never throws.
+   */
+  async function deleteInMax(d: OutgoingDelete): Promise<void> {
+    const ids = { conversationId: d.conversationId, messageId: d.messageId };
+    const key = `outdel:${d.messageId}`;
+    let claim: ClaimResult;
+    try {
+      claim = await dedup.claim(key, OUTBOUND_PENDING_TTL_MS);
+    } catch (err) {
+      logger.warn({ ...ids, ...errorFields(err) }, 'dedup claim failed; deleting anyway');
+      claim = 'owned';
+    }
+    if (claim !== 'owned') {
+      logger.debug({ ...ids, claim }, 'duplicate Chatwoot delete ignored');
+      return;
+    }
+
+    const mids = await storedMids(d);
+    if (!mids) {
+      logger.warn(ids, 'no MAX mids stored for the deleted message');
+      await deleteFailedNote(d, DELETE_NO_MAPPING);
+      // Final: a redelivery could not find the mids either.
+      await dedup
+        .commit(key)
+        .catch((e: unknown) => logger.warn({ ...ids, ...errorFields(e) }, 'dedup commit failed'));
+      return;
+    }
+    let deleted = 0;
+    try {
+      for (const mid of mids) {
+        await deleteOne(d, mid);
+        deleted++;
+      }
+    } catch (err) {
+      let reason = deleteFailureReason(err);
+      if (deleted > 0) reason = `удалено частично (${deleted} из ${mids.length}). ${reason}`;
+      logger.warn(
+        { ...ids, messages: mids.length, deleted, ...errorFields(err) },
+        'Chatwoot -> MAX delete failed',
+      );
+      await deleteFailedNote(d, reason);
+      await dedup
+        .release(key)
+        .catch((e: unknown) => logger.warn({ ...ids, ...errorFields(e) }, 'dedup release failed'));
+      return;
+    }
+    await dedup
+      .commit(key)
+      .catch((e: unknown) => logger.warn({ ...ids, ...errorFields(e) }, 'dedup commit failed'));
+    logger.info({ ...ids, messages: mids.length }, 'deleted in MAX');
+  }
+
+  /** The mids stored on delivery (D6.9); a read failure counts as missing. */
+  async function storedMids(d: OutgoingDelete): Promise<string[] | undefined> {
+    try {
+      const parsed: unknown = JSON.parse((await dedup.get(sentMidsKey(d.messageId))) ?? 'null');
+      return Array.isArray(parsed) &&
+        parsed.length > 0 &&
+        parsed.every((x) => typeof x === 'string')
+        ? (parsed as string[])
+        : undefined;
+    } catch (err) {
+      logger.warn({ messageId: d.messageId, ...errorFields(err) }, 'failed to read MAX mids');
+      return undefined;
+    }
+  }
+
+  /**
+   * D7 echo guard: `del:<mid>` is marked done first, so MAX reporting our own delete back as
+   * `message_removed` is a duplicate for the inbound side (no «Клиент удалил» note).
+   */
+  async function deleteOne(d: OutgoingDelete, mid: string): Promise<void> {
+    const ids = { conversationId: d.conversationId, messageId: d.messageId };
+    const echoKey = `del:${mid}`;
+    try {
+      await dedup.claim(echoKey);
+      await dedup.commit(echoKey);
+    } catch (err) {
+      logger.warn({ ...ids, ...errorFields(err) }, 'failed to mark own delete; echo may show');
+    }
+    try {
+      await withRetry(() => max.deleteMessage(mid), {
+        signal,
+        onRetry: (err, delayMs, retry) =>
+          logger.warn(
+            { ...ids, retry, delayMs, ...errorFields(err) },
+            'MAX delete failed; retrying',
+          ),
+      });
+    } catch (err) {
+      await dedup
+        .release(echoKey)
+        .catch((e: unknown) => logger.warn({ ...ids, ...errorFields(e) }, 'dedup release failed'));
+      throw err;
+    }
+  }
+
+  /** No shutdown signal: the note must still be written while stopping. Never throws. */
+  async function deleteFailedNote(d: OutgoingDelete, reason: string): Promise<void> {
+    try {
+      await chatwoot.createPrivateNote(d.conversationId, DELETE_FAILED_PREFIX + reason);
+    } catch (err) {
+      logger.error(
+        { conversationId: d.conversationId, messageId: d.messageId, ...errorFields(err) },
+        'failed to report a failed MAX delete',
+      );
+    }
   }
 
   /** One MAX message; attachments are downloaded and uploaded right before it is sent. */
@@ -261,14 +401,49 @@ export function createOutboundPipeline(deps: OutboundDeps): OutboundPipeline {
 
   function failureReason(err: unknown): string {
     if (err instanceof DeliveryFailure) return err.reason;
-    if (signal.aborted && err === signal.reason) return FAILURE_REASONS.shutdown;
+    return reasonFor(err, FAILURE_REASONS, 'MAX отклонил сообщение');
+  }
+
+  function deleteFailureReason(err: unknown): string {
+    return reasonFor(err, DELETE_FAILURE_REASONS, 'MAX отклонил запрос');
+  }
+
+  function reasonFor(
+    err: unknown,
+    texts: Record<'chatDenied' | 'rateLimited' | 'unavailable' | 'shutdown' | 'internal', string>,
+    rejected: string,
+  ): string {
+    if (signal.aborted && err === signal.reason) return texts.shutdown;
     const { status, code, retryable } = errorInfo(err);
-    if (status === 403 && code === 'chat.denied') return FAILURE_REASONS.chatDenied;
-    if (status === 429) return FAILURE_REASONS.rateLimited;
-    if (retryable) return FAILURE_REASONS.unavailable;
-    if (status !== undefined)
-      return `MAX отклонил сообщение (${code?.slice(0, 64) ?? `HTTP ${status}`})`;
-    return FAILURE_REASONS.internal;
+    if (status === 403 && code === 'chat.denied') return texts.chatDenied;
+    if (status === 429) return texts.rateLimited;
+    if (retryable) return texts.unavailable;
+    if (status !== undefined) return `${rejected} (${code?.slice(0, 64) ?? `HTTP ${status}`})`;
+    return texts.internal;
+  }
+
+  /**
+   * D10: `typing_on` for the recipient's dialog. Outside the recipient queue, no retries, at most
+   * one per {@link TYPING_THROTTLE_MS}; never rejects, errors only at debug.
+   */
+  async function typing(t: OutgoingTyping): Promise<void> {
+    const chatId = chatIdFor(t.userId) ?? t.chatIdHint;
+    if (!chatId) {
+      logger.debug({ maxUserId: t.userId }, 'typing skipped: no MAX chat_id known');
+      return;
+    }
+    const now = Date.now();
+    const last = lastTyping.get(t.userId);
+    if (last !== undefined && now - last < TYPING_THROTTLE_MS) return;
+    lastTyping.set(t.userId, now);
+    if (lastTyping.size > 1000) {
+      for (const [id, at] of lastTyping) if (now - at >= TYPING_THROTTLE_MS) lastTyping.delete(id);
+    }
+    try {
+      await max.sendAction(chatId, 'typing_on');
+    } catch (err) {
+      logger.debug({ maxUserId: t.userId, ...errorFields(err) }, 'typing_on failed');
+    }
   }
 
   /** D6.4: `failed` status; private note if that fails; never throws. No shutdown signal here. */
@@ -292,6 +467,10 @@ export function createOutboundPipeline(deps: OutboundDeps): OutboundPipeline {
       switch (event.kind) {
         case 'message':
           return queue.run(event.message.userId, () => deliver(event.message));
+        case 'delete':
+          return queue.run(event.delete.userId, () => deleteInMax(event.delete));
+        case 'typing':
+          return typing(event.typing);
         case 'ignored':
           logger.debug({ event: event.event, reason: event.reason }, 'Chatwoot event skipped');
           return;
