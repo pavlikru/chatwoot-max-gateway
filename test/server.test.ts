@@ -7,7 +7,7 @@ import { loadConfig } from '../src/config.js';
 
 const marker = 'SYNTHETIC_PRIVATE_BODY_9d43';
 const secret = 'SYNTHETIC_HMAC_SECRET_82c1';
-const timestamp = '1700000000';
+const timestamp = String(Math.floor(Date.now() / 1000));
 const url = '/chatwoot/webhook';
 const apps: ReturnType<typeof buildServer>[] = [];
 
@@ -211,6 +211,35 @@ describe('Chatwoot authentication and acknowledgement', () => {
       finish();
       await pending;
     }
+  });
+
+  it.each([
+    ['stale', -301],
+    ['future', 301],
+    ['milliseconds', null],
+  ])('rejects a correctly signed %s timestamp with 401', async (_name, skewSec) => {
+    const f = fixture();
+    const nowSec = Math.floor(Date.now() / 1000);
+    const ts = skewSec === null ? String(Date.now()) : String(nowSec + skewSec);
+    const sig =
+      'sha256=' +
+      createHmac('sha256', secret)
+        .update(ts + '.')
+        .update(raw)
+        .digest('hex');
+    const res = await f.app.inject({
+      method: 'POST',
+      url,
+      headers: {
+        'content-type': 'application/json',
+        'x-chatwoot-timestamp': ts,
+        'x-chatwoot-signature': sig,
+      },
+      payload: raw,
+    });
+    expect(res.statusCode).toBe(401);
+    expectNoCalls(f);
+    expect(f.logs.join('')).toContain('stale timestamp');
   });
 
   it('rejects an unsigned request (the secret is mandatory)', async () => {

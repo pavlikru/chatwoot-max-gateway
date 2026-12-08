@@ -2,7 +2,7 @@ import { createHmac } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { createServer as createHttpServer } from 'node:http';
+import { createServer as createHttpServer, type ServerResponse } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,14 +12,66 @@ import { expect, it } from 'vitest';
 const secret = 'synthetic-cw-secret';
 const marker = 'SYNTHETIC_PRIVATE_CONTENT_5e1a';
 
-// Pending/failed-delivery and timeout cases need a real outbound pipeline; they return with it.
-it.each(['idle', 'webhook-accepted', 'double-signal'])(
+it.each(['idle', 'double-signal', 'pending', 'failed-and-pending', 'timeout', 'retrying'])(
   'stops an isolated real gateway safely: %s',
   async (mode) => {
     const directory = await mkdtemp(join(tmpdir(), 'chatwoot-max-shutdown-'));
     const chatwootRequests: string[] = [];
+    const maxRequests: string[] = [];
+    const sentBodies: string[] = [];
+    const patchBodies: string[] = [];
+    let pendingReply: ServerResponse | undefined;
+    let started!: () => void;
+    const deliveryStarted = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    // One loopback stub plays both Chatwoot (/api/v1/...) and the MAX Bot API.
     const stub = createHttpServer((req, res) => {
-      chatwootRequests.push(`${req.method} ${req.url}`);
+      const path = (req.url ?? '').split('?')[0];
+      if (!path?.startsWith('/api/v1/')) {
+        maxRequests.push(`${req.method} ${path}`);
+        res.setHeader('content-type', 'application/json');
+        if (path === '/me') return res.end('{"user_id":2000002,"first_name":"Bot","is_bot":true}');
+        if (path === '/subscriptions') return res.end('{"subscriptions":[]}');
+        if (path === '/updates') return; // long poll: hang until the gateway aborts
+        if (req.method === 'POST' && path === '/messages') {
+          let body = '';
+          req.setEncoding('utf8');
+          req.on('data', (chunk: string) => {
+            body += chunk;
+          });
+          req.on('end', () => {
+            sentBodies.push(body);
+            if (body.includes('retry-this-delivery')) {
+              res.statusCode = 503;
+              res.end('{"code":"internal.error"}');
+            } else if (body.includes('fail-this-delivery')) {
+              res.statusCode = 403;
+              res.end('{"code":"chat.denied","message":"SYNTHETIC_DOWNSTREAM_PRIVATE_BODY"}');
+            } else {
+              pendingReply = res; // hold the reply open: the delivery is in flight
+              started();
+            }
+          });
+          return;
+        }
+        res.statusCode = 404;
+        return res.end('{}');
+      }
+      chatwootRequests.push(`${req.method} ${path}`);
+      res.setHeader('content-type', 'application/json');
+      if (req.method === 'PATCH') {
+        let body = '';
+        req.setEncoding('utf8');
+        req.on('data', (chunk: string) => {
+          body += chunk;
+        });
+        req.on('end', () => {
+          patchBodies.push(body);
+          res.end('{"id":1}');
+        });
+        return;
+      }
       res.statusCode = 404;
       res.end('{}');
     });
@@ -51,8 +103,9 @@ it.each(['idle', 'webhook-accepted', 'double-signal'])(
           PORT: String(address.port),
           LOG_LEVEL: 'info',
           MAX_MODE: 'longpoll',
-          SHUTDOWN_TIMEOUT_MS: '3000',
+          SHUTDOWN_TIMEOUT_MS: mode === 'timeout' ? '200' : '3000',
           MAX_TOKEN: 'synthetic-token',
+          MAX_API_URL: `http://127.0.0.1:${stubAddress.port}`,
           CHATWOOT_URL: `http://127.0.0.1:${stubAddress.port}`,
           CHATWOOT_ACCOUNT_ID: '1',
           CHATWOOT_INBOX_ID: '7',
@@ -96,40 +149,100 @@ it.each(['idle', 'webhook-accepted', 'double-signal'])(
         child.once('exit', earlyExit);
         check();
       });
+    const post = (id: number, text: string) => {
+      const body = JSON.stringify({
+        event: 'message_created',
+        id,
+        message_type: 'outgoing',
+        content_type: 'text',
+        content: `${text} ${marker}`,
+        private: false,
+        inbox: { id: 7 },
+        conversation: { id: 12, contact_inbox: { source_id: '987654321987654' } },
+      });
+      const timestamp = String(Math.floor(Date.now() / 1000));
+      const signature =
+        'sha256=' + createHmac('sha256', secret).update(`${timestamp}.${body}`).digest('hex');
+      return fetch(`http://127.0.0.1:${address.port}/chatwoot/webhook`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-chatwoot-timestamp': timestamp,
+          'x-chatwoot-signature': signature,
+        },
+        body,
+        signal: AbortSignal.timeout(2000),
+      });
+    };
+    const delivering = mode === 'pending' || mode === 'failed-and-pending' || mode === 'timeout';
     try {
       await waitForLog('gateway listening');
-      if (mode === 'webhook-accepted') {
-        const body = JSON.stringify({ event: 'message_created', content: marker });
-        const timestamp = '1700000000';
-        const signature =
-          'sha256=' + createHmac('sha256', secret).update(`${timestamp}.${body}`).digest('hex');
-        const res = await fetch(`http://127.0.0.1:${address.port}/chatwoot/webhook`, {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            'x-chatwoot-timestamp': timestamp,
-            'x-chatwoot-signature': signature,
-          },
-          body,
-          signal: AbortSignal.timeout(2000),
-        });
-        expect(res.status).toBe(200);
-        await waitForLog('outbound delivery is not implemented yet');
+      if (delivering) {
+        if (mode === 'failed-and-pending')
+          expect((await post(1, 'fail-this-delivery')).status).toBe(200);
+        const response = await post(2, 'slow-delivery');
+        expect(response.status).toBe(200);
+        await deliveryStarted;
+      }
+      if (mode === 'retrying') {
+        expect((await post(1, 'retry-this-delivery')).status).toBe(200);
+        await waitForLog('MAX send failed; retrying');
       }
       child.kill('SIGTERM');
       if (mode === 'double-signal') child.kill('SIGINT');
-      expect(await exited).toEqual([0, null]);
+      if (delivering) {
+        await waitForLog('draining background deliveries');
+        expect(child.exitCode).toBeNull();
+        child.kill('SIGINT');
+        if (mode !== 'timeout') {
+          await post(3, 'must-not-be-accepted').then(
+            (response) => expect(response.status).toBe(503),
+            () => {},
+          );
+          expect(sentBodies.some((body) => body.includes('must-not-be-accepted'))).toBe(false);
+          pendingReply?.end('{"message":{"body":{"mid":"mid.synthetic.1"}}}');
+        }
+      }
+      expect(await exited).toEqual([mode === 'timeout' ? 1 : 0, null]);
       expect(logs.match(/"msg":"shutting down"/g)).toHaveLength(1);
       expect(logs).toContain('draining background deliveries');
-      expect(logs).toContain('shutdown complete');
-      if (mode === 'webhook-accepted') expect(logs).toContain('"level":40');
+      if (mode === 'timeout') {
+        expect(logs).toContain('aborting outbound retries');
+        expect(logs).toContain('shutdown timed out');
+        expect(logs).toContain('"pendingTasks":1');
+        expect(logs).not.toContain('shutdown complete');
+      } else {
+        expect(logs).toContain('shutdown complete');
+      }
+      if (mode === 'pending' || mode === 'failed-and-pending') {
+        expect(logs).toContain('relayed Chatwoot -> MAX');
+      }
+      if (mode === 'failed-and-pending' || mode === 'retrying') {
+        expect(logs).toContain('Chatwoot -> MAX delivery failed');
+        expect(chatwootRequests).toEqual(['PATCH /api/v1/accounts/1/conversations/12/messages/1']);
+      }
+      if (mode === 'retrying') {
+        // The shutdown deadline cut the retry wait short; the agent sees why.
+        expect(logs).toContain('aborting outbound retries');
+        expect(JSON.parse(patchBodies[0] ?? '{}')).toEqual({
+          status: 'failed',
+          external_error: 'Шлюз остановлен, сообщение не доставлено',
+        });
+      } else if (mode !== 'failed-and-pending') {
+        expect(chatwootRequests).toEqual([]);
+      }
       expect(logs).not.toContain(marker);
       expect(logs).not.toContain(secret);
-      expect(chatwootRequests).toEqual([]);
+      expect(logs).not.toContain('SYNTHETIC_DOWNSTREAM_PRIVATE_BODY');
+      expect(logs).not.toContain('987654321987654');
+      expect(maxRequests.slice(0, 3)).toEqual(['GET /subscriptions', 'GET /me', 'GET /updates']);
+      expect(maxRequests).not.toContain('DELETE /subscriptions');
+      expect(logs).toContain('MAX long polling stopped');
       expect(errors).toBe('');
     } finally {
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
       await exited;
+      pendingReply?.destroy();
       await new Promise<void>((resolve, reject) => {
         stub.close((error) => (error ? reject(error) : resolve()));
         stub.closeAllConnections();

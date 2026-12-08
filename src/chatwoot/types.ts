@@ -19,8 +19,13 @@ export interface ChatwootContact {
 
 export interface ChatwootConversation {
   id: number;
+  /** open | resolved | pending | snoozed */
   status?: string;
   inbox_id?: number;
+  muted?: boolean;
+  /** Unix seconds. */
+  last_activity_at?: number;
+  created_at?: number;
 }
 
 export interface ChatwootMessage {
@@ -44,11 +49,14 @@ export interface ChatwootWebhookAttachment {
  */
 export interface ChatwootWebhookPayload {
   event?: string;
+  /** Message id. */
+  id?: number;
   /** "incoming" | "outgoing" | "template" | "activity" */
   message_type?: string;
+  /** "text" | "input_csat" | "input_select" | … */
+  content_type?: string | null;
   content?: string | null;
   private?: boolean;
-  source_id?: string;
   attachments?: ChatwootWebhookAttachment[];
   sender?: { type?: string; name?: string };
   inbox_id?: number;
@@ -58,6 +66,5 @@ export interface ChatwootWebhookPayload {
     inbox_id?: number;
     inbox?: { id?: number; name?: string };
     contact_inbox?: { source_id?: string };
-    meta?: { sender?: { id?: number; identifier?: string | null } };
   };
 }

@@ -7,7 +7,8 @@
  */
 
 /** Kind of a normalized attachment, mapped from both MAX and Chatwoot. */
-export type AttachmentKind = 'image' | 'file' | 'audio' | 'video' | 'sticker' | 'link' | 'location';
+export type AttachmentKind =
+  'image' | 'file' | 'audio' | 'video' | 'sticker' | 'link' | 'location' | 'contact' | 'unknown';
 
 /**
  * A normalized attachment.
@@ -25,25 +26,55 @@ export interface NormalizedAttachment {
   text?: string;
 }
 
-/** A message coming from MAX, normalized for the inbound pipeline. */
+/** A message a MAX user sent to the bot in a dialog, normalized for the inbound pipeline. */
 export interface IncomingMessage {
-  /** MAX user id (int64, kept as a string). Used as the Chatwoot contact `source_id`. */
+  /** MAX message id: dedup key and Chatwoot `message.source_id`. */
+  mid: string;
+  /** MAX user id (int64 as a string). Chatwoot `contact_inbox.source_id`. */
   userId: string;
-  /** MAX peer (chat) id as a string. Equals `userId` for direct dialogs. */
-  peerId: string;
-  /** Plain text content (may be empty when only attachments are present). */
+  /** MAX dialog `chat_id` (int64 as a string), needed for chat actions such as typing. */
+  chatId?: string;
+  /** Text including the forward prefix; may be empty when only attachments are present. */
   text: string;
+  /** Body and forwarded attachments together. */
   attachments: NormalizedAttachment[];
-  /** MAX message id, used for deduplication. */
-  messageId: string;
+  firstName?: string;
+  lastName?: string;
+  name?: string;
+  username?: string;
+  /** Milliseconds. */
+  timestamp: number;
 }
 
-/** A MAX user profile used to enrich the Chatwoot contact. */
-export interface UserProfile {
-  id: string;
-  name: string;
-  avatarUrl?: string;
+/** Result of normalizing one MAX update. */
+export type InboundEvent =
+  | { kind: 'message'; message: IncomingMessage }
+  /** Nothing to do (other chat types, bots, recognized-but-later update types). Debug log, ACK. */
+  | { kind: 'ignored'; updateType: string; reason: string }
+  /** Cannot be processed and a retry will not help (e.g. `message_created` without `message`). Warn log, ACK. */
+  | { kind: 'unprocessable'; updateType: string; reason: string };
+
+/** An agent reply from Chatwoot to relay to a MAX user (Chatwoot → MAX). */
+export interface OutgoingMessage {
+  /** Chatwoot message id: dedup key and the target of the `failed` status. */
+  messageId: number;
+  /** Chatwoot conversation id as used in API paths. */
+  conversationId: number;
+  /** MAX user id (int64 as a string, digits only) from `contact_inbox.source_id`. */
+  userId: string;
+  /** Message text; empty when the message carries only attachments. */
+  text: string;
+  /** `url` is the Chatwoot `data_url`. shortcut: not uploaded until M5, only counted. */
+  attachments: NormalizedAttachment[];
 }
+
+/** Result of normalizing one Chatwoot webhook event. M6/M7 add their own kinds here. */
+export type OutboundEvent =
+  | { kind: 'message'; message: OutgoingMessage }
+  /** Not ours to relay (other events, private notes, incoming, other inbox, forms). Debug log. */
+  | { kind: 'ignored'; event: string; reason: string }
+  /** Should be relayed but cannot be (no valid recipient, malformed). Warn log, nothing sent. */
+  | { kind: 'unprocessable'; event: string; reason: string };
 
 /** A binary payload ready to be uploaded somewhere. */
 export interface DownloadedFile {

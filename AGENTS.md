@@ -35,6 +35,7 @@ npm run typecheck
 npm run format
 npm run format:check
 npm run max:check    # live smoke check of the MAX client (needs MAX_TOKEN in .env)
+npm run max:unsubscribe  # remove the bot's MAX webhook subscription(s); manual only (D4)
 npm run probe:max    # live MAX probe, writes raw captures to .tmp/probe/ (personal data, never commit)
 npm run probe:chatwoot  # live Chatwoot probe against a test inbox
 ```

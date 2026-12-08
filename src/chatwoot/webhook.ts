@@ -1,6 +1,9 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
-import type { Config } from '../config.js';
-import type { ChatwootWebhookPayload } from './types.js';
+import { z } from 'zod';
+import type { AttachmentKind, NormalizedAttachment, OutboundEvent } from '../types.js';
+
+/** D11: a webhook whose timestamp is further than this from now (either way) is rejected. */
+export const WEBHOOK_MAX_SKEW_MS = 5 * 60 * 1000;
 
 /**
  * Verify a Chatwoot webhook HMAC signature.
@@ -32,33 +35,117 @@ export function verifySignature(
 }
 
 /**
- * Decide whether an outbound webhook payload should be relayed to MAX.
- *
- * Only agent-authored, non-private, outgoing messages on the configured MAX
- * inbox are forwarded. Bot/echo and incoming events are ignored.
+ * `X-Chatwoot-Timestamp` is Unix **seconds**: the 10-digit value in
+ * test/fixtures/chatwoot-4.18-trigger.json. A millisecond value lands far in the future and is
+ * rejected. Not yet confirmed on 4.20.3 (VERIFIED.md, «схема подписи»).
  */
-export function shouldForwardOutbound(payload: ChatwootWebhookPayload, config: Config): boolean {
-  if (payload.event && payload.event !== 'message_created') return false;
-  if (payload.message_type !== 'outgoing') return false;
-  if (payload.private) return false;
-  return extractInboxId(payload) === config.chatwootInboxId;
+export function isFreshTimestamp(timestamp: string | undefined, nowMs = Date.now()): boolean {
+  if (!timestamp || !/^\d{1,12}$/.test(timestamp)) return false;
+  return Math.abs(nowMs - Number(timestamp) * 1000) <= WEBHOOK_MAX_SKEW_MS;
 }
 
-function extractInboxId(payload: ChatwootWebhookPayload): number | undefined {
+const idSchema = z.number().int().positive();
+const inboxRef = z.object({ id: z.number().nullish() }).nullish();
+
+/** Only the fields the gateway reads; unknown fields are ignored. */
+const messageCreatedSchema = z.object({
+  id: z.unknown(),
+  message_type: z.string().nullish(),
+  content_type: z.string().nullish(),
+  content: z.string().nullish(),
+  private: z.boolean().nullish(),
+  attachments: z
+    .array(z.object({ file_type: z.string().nullish(), data_url: z.string().nullish() }))
+    .nullish(),
+  inbox_id: z.number().nullish(),
+  inbox: inboxRef,
+  conversation: z
+    .object({
+      id: z.unknown(),
+      inbox_id: z.number().nullish(),
+      inbox: inboxRef,
+      contact_inbox: z.object({ source_id: z.unknown() }).nullish(),
+    })
+    .nullish(),
+});
+type MessageCreated = z.infer<typeof messageCreatedSchema>;
+
+/** Message types relayed to MAX: agent replies and Chatwoot auto-replies/greetings. */
+const RELAYED_MESSAGE_TYPES = new Set(['outgoing', 'template']);
+
+/** Turn a verified Chatwoot webhook body into an {@link OutboundEvent}. Never throws. */
+export function normalizeChatwootEvent(body: unknown, inboxId: number): OutboundEvent {
+  const raw = typeof body === 'object' && body !== null ? (body as { event?: unknown }) : {};
+  const event = typeof raw.event === 'string' ? raw.event.slice(0, 64) : '(none)';
+  switch (event) {
+    case 'message_created':
+      return normalizeMessageCreated(body, inboxId);
+    // M6: case 'message_updated' — operator deleted a message (D7).
+    // M7: case 'conversation_typing_on' — typing indicator (D10).
+    default:
+      return { kind: 'ignored', event, reason: 'event type not handled' };
+  }
+}
+
+function normalizeMessageCreated(body: unknown, inboxId: number): OutboundEvent {
+  const event = 'message_created';
+  const parsed = messageCreatedSchema.safeParse(body);
+  if (!parsed.success) return { kind: 'unprocessable', event, reason: 'malformed payload' };
+  const p = parsed.data;
+  if (p.private === true) return { kind: 'ignored', event, reason: 'private note' };
+  if (extractInboxId(p) !== inboxId) return { kind: 'ignored', event, reason: 'other inbox' };
+  if (!p.message_type || !RELAYED_MESSAGE_TYPES.has(p.message_type)) {
+    return {
+      kind: 'ignored',
+      event,
+      reason: `message_type ${p.message_type?.slice(0, 32) ?? '(none)'}`,
+    };
+  }
+  if (p.content_type && p.content_type !== 'text') {
+    return { kind: 'ignored', event, reason: `content_type ${p.content_type.slice(0, 32)}` };
+  }
+  const messageId = idSchema.safeParse(p.id);
+  const conversationId = idSchema.safeParse(p.conversation?.id);
+  if (!messageId.success || !conversationId.success) {
+    return { kind: 'unprocessable', event, reason: 'missing message or conversation id' };
+  }
+  const userId = extractPeerId(p);
+  if (!userId) return { kind: 'unprocessable', event, reason: 'no valid MAX recipient' };
+  const text = p.content?.trim() ? p.content : '';
+  const attachments = (p.attachments ?? []).map((a): NormalizedAttachment => ({
+    kind: attachmentKind(a.file_type),
+    url: a.data_url ?? undefined,
+  }));
+  if (!text && attachments.length === 0) return { kind: 'ignored', event, reason: 'empty message' };
+  return {
+    kind: 'message',
+    message: {
+      messageId: messageId.data,
+      conversationId: conversationId.data,
+      userId,
+      text,
+      attachments,
+    },
+  };
+}
+
+function extractInboxId(p: MessageCreated): number | undefined {
   return (
-    payload.inbox?.id ??
-    payload.inbox_id ??
-    payload.conversation?.inbox_id ??
-    payload.conversation?.inbox?.id
+    p.inbox?.id ?? p.inbox_id ?? p.conversation?.inbox_id ?? p.conversation?.inbox?.id ?? undefined
   );
 }
 
-/** Extract the MAX peer id (= contact `source_id`, int64 kept as a string) from an outbound payload. */
-export function extractPeerId(payload: ChatwootWebhookPayload): string | undefined {
-  const sourceId =
-    payload.conversation?.contact_inbox?.source_id ??
-    payload.source_id ??
-    payload.conversation?.meta?.sender?.identifier ??
-    undefined;
-  return sourceId ? String(sourceId) : undefined;
+/**
+ * The MAX recipient (`user_id`, int64 kept as a string): only `conversation.contact_inbox.source_id`,
+ * and only when it is all digits. Other ids (e.g. `identifier = "max:<id>"`) are never used.
+ */
+export function extractPeerId(payload: {
+  conversation?: { contact_inbox?: { source_id?: unknown } | null } | null;
+}): string | undefined {
+  const sourceId = payload.conversation?.contact_inbox?.source_id;
+  return typeof sourceId === 'string' && /^\d{1,20}$/.test(sourceId) ? sourceId : undefined;
+}
+
+function attachmentKind(fileType: string | null | undefined): AttachmentKind {
+  return fileType === 'image' || fileType === 'video' || fileType === 'audio' ? fileType : 'file';
 }
