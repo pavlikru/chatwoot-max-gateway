@@ -1,0 +1,46 @@
+{
+  "name": "chatwoot-max-gateway",
+  "version": "0.1.0",
+  "description": "Gateway bridging MAX messenger (max.ru) bots with Chatwoot (open-source) via the API channel.",
+  "license": "MIT",
+  "author": "pavlikru",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0 <25"
+  },
+  "main": "dist/index.js",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc -p tsconfig.build.json",
+    "start": "node dist/index.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "setup:inbox": "tsx scripts/setup-chatwoot-inbox.ts"
+  },
+  "dependencies": {
+    "dotenv": "^18.0.8",
+    "fastify": "^5.12.7",
+    "pino": "^10.4.0",
+    "zod": "^3.25.76"
+  },
+  "optionalDependencies": {
+    "redis": "^6.3.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^24.19.2",
+    "eslint": "^10.13.0",
+    "eslint-config-prettier": "^10.1.8",
+    "pino-pretty": "^13.2.0",
+    "prettier": "^3.9.10",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.72.0",
+    "vitest": "^5.0.5"
+  }
+}
