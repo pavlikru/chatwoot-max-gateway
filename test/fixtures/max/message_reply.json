@@ -1,0 +1,43 @@
+{
+  "message": {
+    "recipient": {
+      "chat_type": "dialog",
+      "chat_id": 3000003,
+      "user_id": 2000002
+    },
+    "timestamp": 1796760290655,
+    "body": {
+      "mid": "mid.00000000000000000000000000000001",
+      "seq": "100000000000000002",
+      "text": "Ответ"
+    },
+    "sender": {
+      "user_id": 1000001,
+      "first_name": "Иван",
+      "is_bot": false,
+      "last_name": "Тестов",
+      "last_activity_time": 1796760284000,
+      "name": "Иван Тестов"
+    },
+    "link": {
+      "type": "reply",
+      "message": {
+        "mid": "mid.00000000000000000000000000000003",
+        "seq": "100000000000000004",
+        "text": "Исходное сообщение"
+      },
+      "sender": {
+        "user_id": 2000002,
+        "first_name": "Test Bot",
+        "is_bot": true,
+        "username": "id0000000000_bot",
+        "last_activity_time": 1796760290676,
+        "name": "Test Bot"
+      },
+      "chat_id": 3000003
+    }
+  },
+  "timestamp": 1796760290655,
+  "user_locale": "ru",
+  "update_type": "message_created"
+}

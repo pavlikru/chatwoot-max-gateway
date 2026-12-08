@@ -29,7 +29,7 @@ export async function downloadFile(
   return { filename, mimeType, bytes };
 }
 
-function filenameFromUrl(url: string): string | undefined {
+export function filenameFromUrl(url: string): string | undefined {
   try {
     const { pathname } = new URL(url);
     const last = pathname.split('/').filter(Boolean).pop();

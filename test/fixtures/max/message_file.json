@@ -1,0 +1,38 @@
+{
+  "message": {
+    "recipient": {
+      "chat_type": "dialog",
+      "chat_id": 3000003,
+      "user_id": 2000002
+    },
+    "timestamp": 1796760391598,
+    "body": {
+      "mid": "mid.00000000000000000000000000000001",
+      "seq": "100000000000000002",
+      "text": "",
+      "attachments": [
+        {
+          "payload": {
+            "url": "https://fd.oneme.ru/getfile?rq=FAKE&expires=1796764800",
+            "token": "fake-token-3AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "fileId": 9000000004
+          },
+          "filename": "document.pdf",
+          "size": 592,
+          "type": "file"
+        }
+      ]
+    },
+    "sender": {
+      "user_id": 1000001,
+      "first_name": "Иван",
+      "is_bot": false,
+      "last_name": "Тестов",
+      "last_activity_time": 1796760374000,
+      "name": "Иван Тестов"
+    }
+  },
+  "timestamp": 1796760391598,
+  "user_locale": "ru",
+  "update_type": "message_created"
+}

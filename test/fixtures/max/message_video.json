@@ -1,0 +1,40 @@
+{
+  "message": {
+    "recipient": {
+      "chat_type": "dialog",
+      "chat_id": 3000003,
+      "user_id": 2000002
+    },
+    "timestamp": 1796760431358,
+    "body": {
+      "mid": "mid.00000000000000000000000000000001",
+      "seq": "100000000000000002",
+      "text": "",
+      "attachments": [
+        {
+          "payload": {
+            "url": "https://maxvd687.okcdn.ru/?expires=1796764800&srcIp=FAKE&pr=FAKE&srcAg=FAKE&ms=FAKE&type=FAKE&sig=FAKE&ct=FAKE&urls=FAKE&clientType=FAKE&id=FAKE&scl=FAKE",
+            "token": "fake-token-3AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "id": 90000000000004
+          },
+          "thumbnail": {
+            "url": "https://pimg.mycdn.me/getImage?disableStub=FAKE&type=FAKE&url=FAKE&signatureToken=FAKE"
+          },
+          "duration": 3,
+          "type": "video"
+        }
+      ]
+    },
+    "sender": {
+      "user_id": 1000001,
+      "first_name": "Иван",
+      "is_bot": false,
+      "last_name": "Тестов",
+      "last_activity_time": 1796760404000,
+      "name": "Иван Тестов"
+    }
+  },
+  "timestamp": 1796760431358,
+  "user_locale": "ru",
+  "update_type": "message_created"
+}

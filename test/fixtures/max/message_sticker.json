@@ -1,0 +1,37 @@
+{
+  "message": {
+    "recipient": {
+      "chat_type": "dialog",
+      "chat_id": 3000003,
+      "user_id": 2000002
+    },
+    "timestamp": 1796760470023,
+    "body": {
+      "mid": "mid.00000000000000000000000000000001",
+      "seq": "100000000000000002",
+      "text": "",
+      "attachments": [
+        {
+          "payload": {
+            "code": "fake-code-3",
+            "url": "https://i.oneme.ru/getSmile?smileId=FAKE&smileType=FAKE"
+          },
+          "width": 170,
+          "height": 170,
+          "type": "sticker"
+        }
+      ]
+    },
+    "sender": {
+      "user_id": 1000001,
+      "first_name": "Иван",
+      "is_bot": false,
+      "last_name": "Тестов",
+      "last_activity_time": 1796760464000,
+      "name": "Иван Тестов"
+    }
+  },
+  "timestamp": 1796760470023,
+  "user_locale": "ru",
+  "update_type": "message_created"
+}

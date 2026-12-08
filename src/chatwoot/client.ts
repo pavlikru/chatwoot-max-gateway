@@ -7,7 +7,8 @@ import type { ChatwootContact, ChatwootConversation, ChatwootMessage } from './t
  * Thin client over the Chatwoot Application API.
  *
  * Base URL: `${CHATWOOT_URL}/api/v1/accounts/${ACCOUNT_ID}`.
- * Auth: `api_access_token` header.
+ * Auth: `api-access-token` header. Hyphens, not underscores: nginx/Angie drop headers with
+ * underscores by default, and Rails maps both spellings to the same header.
  */
 export class ChatwootClient {
   private readonly base: string;
@@ -23,7 +24,7 @@ export class ChatwootClient {
     const res = await fetch(`${this.base}${path}`, {
       ...init,
       headers: {
-        api_access_token: this.config.chatwootToken,
+        'api-access-token': this.config.chatwootToken,
         ...(init.headers ?? {}),
       },
     });

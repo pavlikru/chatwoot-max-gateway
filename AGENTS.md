@@ -12,7 +12,7 @@ not fork or modify Chatwoot.
 - Design decisions and their reasons: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). It is the
   contract. If your task conflicts with it, stop and report — do not silently deviate.
 - Milestones and acceptance criteria: [docs/PLAN.md](docs/PLAN.md).
-- Facts confirmed against live MAX/Chatwoot: `docs/VERIFIED.md` (created in milestone M1).
+- Facts confirmed against live MAX/Chatwoot: [docs/VERIFIED.md](docs/VERIFIED.md).
 
 Data flow:
 
@@ -34,6 +34,9 @@ npm run lint
 npm run typecheck
 npm run format
 npm run format:check
+npm run max:check    # live smoke check of the MAX client (needs MAX_TOKEN in .env)
+npm run probe:max    # live MAX probe, writes raw captures to .tmp/probe/ (personal data, never commit)
+npm run probe:chatwoot  # live Chatwoot probe against a test inbox
 ```
 
 ## Definition of Done (every change)
@@ -55,6 +58,7 @@ npm run format:check
   `Number()`/`parseInt` them. MAX timestamps are milliseconds.
 - MAX errors: branch on `code`, never on `message`. Some methods return HTTP 200 with
   `success:false` — the client must surface that as an error.
+- Chatwoot auth header is `api-access-token` (hyphens), never `api_access_token`: reverse proxies drop underscored headers.
 - Every `fetch` has a timeout.
 - Log via `pino`. Never log tokens, secrets, request bodies, message text, or file URLs with
   their query string.

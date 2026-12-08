@@ -29,7 +29,7 @@ async function main(): Promise<void> {
   const url = `${config.chatwootUrl}/api/v1/accounts/${config.chatwootAccountId}/inboxes`;
   const res = await fetch(url, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', api_access_token: config.chatwootToken },
+    headers: { 'content-type': 'application/json', 'api-access-token': config.chatwootToken },
     body: JSON.stringify({ name, channel: { type: 'api', webhook_url: webhookUrl } }),
   });
 

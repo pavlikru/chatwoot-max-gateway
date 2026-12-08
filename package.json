@@ -20,12 +20,16 @@
     "format:check": "prettier --check .",
     "test": "vitest run",
     "test:watch": "vitest",
-    "setup:inbox": "tsx scripts/setup-chatwoot-inbox.ts"
+    "setup:inbox": "tsx scripts/setup-chatwoot-inbox.ts",
+    "max:check": "tsx scripts/max-check.ts",
+    "probe:max": "tsx scripts/probe-max.ts",
+    "probe:chatwoot": "tsx scripts/probe-chatwoot.ts"
   },
   "dependencies": {
     "dotenv": "^18.0.8",
     "fastify": "^5.12.7",
     "pino": "^10.4.0",
+    "undici": "7.30.5",
     "zod": "^3.25.76"
   },
   "optionalDependencies": {

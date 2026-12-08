@@ -17,6 +17,8 @@ ENV NODE_ENV=production
 COPY package.json package-lock.json ./
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
+# MAX-only trust root (D3), resolved relative to dist/max/client.js
+COPY certs ./certs
 
 EXPOSE 3000
 USER node

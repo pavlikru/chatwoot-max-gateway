@@ -1,0 +1,16 @@
+{
+  "chat_id": 3000003,
+  "user": {
+    "user_id": 1000001,
+    "first_name": "Иван",
+    "is_bot": false,
+    "last_name": "Тестов",
+    "last_activity_time": 1796760224000,
+    "avatar_url": "https://i.oneme.ru/i?r=FAKE",
+    "full_avatar_url": "https://i.oneme.ru/i?r=FAKE",
+    "name": "Иван Тестов"
+  },
+  "timestamp": 1796760230710,
+  "user_locale": "ru",
+  "update_type": "bot_started"
+}
