@@ -16,8 +16,8 @@ import { errorInfo } from './retry.js';
 /** D6.4: under MAX's 30 s webhook timeout and under PENDING_TTL_MS (60 s), so two handlers never overlap. */
 export const EVENT_DEADLINE_MS = 25_000;
 
-/** D6.3: MAX delivers a user's webhooks concurrently (observed spread ≈0.7 s); restore send order. */
-export const REORDER_WINDOW_MS = 1_000;
+/** D6.3: MAX delivers a user's webhooks concurrently (a later message seen up to ≈0.7 s ahead); restore send order. */
+export const REORDER_WINDOW_MS = 1_500;
 
 /** D6.4: all attachment downloads of one message together (also cut by the event deadline). */
 export const ATTACHMENT_BUDGET_MS = 15_000;
