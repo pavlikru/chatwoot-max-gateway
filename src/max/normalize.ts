@@ -140,7 +140,11 @@ function toAttachments(list: MaxAttachment[] | null | undefined): NormalizedAtta
       case 'location':
         out.push({
           kind: 'location',
-          text: `Геопозиция: https://yandex.ru/maps/?pt=${a.longitude},${a.latitude}&z=16`,
+          // VERIFIED.md: MAX sent 0,0 for a real location from the phone app; no map link to nowhere.
+          text:
+            a.latitude === 0 && a.longitude === 0
+              ? 'Геопозиция (MAX не передал координаты)'
+              : `Геопозиция: https://yandex.ru/maps/?pt=${a.longitude},${a.latitude}&z=16`,
         });
         break;
       case 'share': {

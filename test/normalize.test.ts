@@ -87,6 +87,17 @@ describe('normalizeUpdate: message_created', () => {
     expect(m.attachments).toEqual([attachment]);
   });
 
+  it('location 0,0 (what MAX sent for a real phone location) gets no map link', () => {
+    const u = fixture('message_text');
+    (u.message as { body: Record<string, unknown> }).body.attachments = [
+      { type: 'location', latitude: 0, longitude: 0 },
+    ];
+    const e = normalizeUpdate(u, BOT);
+    expect(e.kind === 'message' && e.message.attachments).toEqual([
+      { kind: 'location', text: 'Геопозиция (MAX не передал координаты)' },
+    ]);
+  });
+
   it('contact, location and share become text; keyboards drop; unknown types are marked', () => {
     const u = fixture('message_text');
     (u.message as { body: Record<string, unknown> }).body.attachments = [
