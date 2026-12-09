@@ -142,7 +142,7 @@ const updateListSchema = z.object({
 });
 const uploadResultSchema = z.object({
   token: z.string().optional(),
-  photos: z.record(z.object({ token: z.string() })).optional(),
+  photos: z.record(z.string(), z.object({ token: z.string() })).optional(),
 });
 
 const LONG_POLL_MARGIN_MS = 10_000;

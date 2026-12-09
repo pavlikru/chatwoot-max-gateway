@@ -216,7 +216,7 @@ export const uploadEndpointSchema = z.object({
 
 export const videoDetailsSchema = z.object({
   token: z.string(),
-  urls: z.record(z.string().nullish()).nullish(),
+  urls: z.record(z.string(), z.string().nullish()).nullish(),
   thumbnail: z.object({ url: z.string() }).nullish(),
   width: z.number().optional(),
   height: z.number().optional(),

@@ -50,7 +50,7 @@ const inboxRef = z.object({ id: z.number().nullish() }).nullish();
 
 /** Only the fields the gateway reads; unknown fields are ignored. */
 const messageCreatedSchema = z.object({
-  id: z.unknown(),
+  id: z.unknown().optional(),
   message_type: z.string().nullish(),
   content_type: z.string().nullish(),
   content: z.string().nullish(),
@@ -62,10 +62,10 @@ const messageCreatedSchema = z.object({
   inbox: inboxRef,
   conversation: z
     .object({
-      id: z.unknown(),
+      id: z.unknown().optional(),
       inbox_id: z.number().nullish(),
       inbox: inboxRef,
-      contact_inbox: z.object({ source_id: z.unknown() }).nullish(),
+      contact_inbox: z.object({ source_id: z.unknown().optional() }).nullish(),
     })
     .nullish(),
 });
@@ -187,17 +187,17 @@ function isDeleted(attrs: unknown): boolean {
  * Anything unusable is ignored, never a warning: typing is decoration.
  */
 const typingSchema = z.object({
-  is_private: z.unknown(),
+  is_private: z.unknown().optional(),
   inbox_id: z.number().nullish(),
   inbox: inboxRef,
-  contact: z.object({ additional_attributes: z.unknown() }).nullish(),
+  contact: z.object({ additional_attributes: z.unknown().optional() }).nullish(),
   conversation: z
     .object({
       inbox_id: z.number().nullish(),
       inbox: inboxRef,
-      contact_inbox: z.object({ source_id: z.unknown() }).nullish(),
+      contact_inbox: z.object({ source_id: z.unknown().optional() }).nullish(),
       meta: z
-        .object({ sender: z.object({ additional_attributes: z.unknown() }).nullish() })
+        .object({ sender: z.object({ additional_attributes: z.unknown().optional() }).nullish() })
         .nullish(),
     })
     .nullish(),

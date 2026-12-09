@@ -31,7 +31,7 @@ MAX (бот)  ⇄  chatwoot-max-gateway  ⇄  Chatwoot (API-инбокс)
 ## 3. Конфигурация
 
 ```bash
-git clone <адрес этого репозитория> chatwoot-max-gateway
+git clone https://github.com/pavlikru/chatwoot-max-gateway.git
 cd chatwoot-max-gateway
 cp .env.example .env
 ```

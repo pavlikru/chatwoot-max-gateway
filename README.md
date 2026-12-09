@@ -53,7 +53,7 @@ Docker. Один экземпляр шлюза = один бот MAX = один 
 Нужны Docker с Compose, Chatwoot с API-инбоксом и публичный HTTPS-адрес для шлюза.
 
 ```bash
-git clone <адрес этого репозитория> chatwoot-max-gateway
+git clone https://github.com/pavlikru/chatwoot-max-gateway.git
 cd chatwoot-max-gateway
 cp .env.example .env     # заполнить: MAX_*, CHATWOOT_*, PUBLIC_URL
 docker compose up -d --build
