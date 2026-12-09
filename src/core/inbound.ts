@@ -16,6 +16,9 @@ import { errorInfo } from './retry.js';
 /** D6.4: under MAX's 30 s webhook timeout and under PENDING_TTL_MS (60 s), so two handlers never overlap. */
 export const EVENT_DEADLINE_MS = 25_000;
 
+/** D6.3: MAX delivers a user's webhooks concurrently (observed spread ≈0.7 s); restore send order. */
+export const REORDER_WINDOW_MS = 1_000;
+
 /** D6.4: all attachment downloads of one message together (also cut by the event deadline). */
 export const ATTACHMENT_BUDGET_MS = 15_000;
 /**
@@ -73,6 +76,11 @@ export interface InboundDeps {
   logger: Logger;
   /** D10: `dialog_with_user.avatar_url` of a MAX dialog; may reject, `signal` aborts the call. */
   avatarUrlFor?: (chatId: string, signal: AbortSignal) => Promise<string | null | undefined>;
+  /**
+   * D6.3: how long an event waits for older events of the same user before entering the user's
+   * queue ({@link REORDER_WINDOW_MS} for webhooks). Default 0: no waiting.
+   */
+  reorderWindowMs?: number;
 }
 
 export interface InboundPipeline {
@@ -85,9 +93,33 @@ export interface InboundPipeline {
 /** MAX → Chatwoot: dedup claim → contact/conversation → `incoming` message with `source_id = mid`. */
 export function createInboundPipeline(deps: InboundDeps): InboundPipeline {
   const { chatwoot, max, attachmentLimitBytes, dedup, inboxId, logger, avatarUrlFor } = deps;
+  const reorderWindowMs = deps.reorderWindowMs ?? 0;
   const limitText = `больше ${formatMb(attachmentLimitBytes)} МБ`;
   const queue = new KeyedQueue();
   const chatIds = new Map<string, string>();
+  /** D6.3: per user, events still in their reorder window, in arrival order. */
+  const waiting = new Map<string, { orderKey: number; enter: () => void }[]>();
+
+  /**
+   * D6.3: `enter` runs after {@link reorderWindowMs}; when an event's window ends, the user's
+   * waiting events with an order key ≤ its own enter first (oldest first, ties by arrival).
+   */
+  function afterWindow(userId: string, orderKey: number, enter: () => void): void {
+    const self = { orderKey, enter };
+    waiting.set(userId, [...(waiting.get(userId) ?? []), self]);
+    setTimeout(() => {
+      const list = waiting.get(userId);
+      if (!list?.includes(self)) return; // already let in when a newer event's window ended
+      // Stable sort: equal keys keep arrival order.
+      const due = list
+        .filter((e) => e.orderKey <= orderKey)
+        .sort((x, y) => x.orderKey - y.orderKey);
+      const rest = list.filter((e) => e.orderKey > orderKey);
+      if (rest.length > 0) waiting.set(userId, rest);
+      else waiting.delete(userId);
+      for (const e of due) e.enter();
+    }, reorderWindowMs);
+  }
 
   /**
    * D10: the https avatar URL of the user's dialog, within {@link AVATAR_TIMEOUT_MS} and the event
@@ -355,6 +387,7 @@ export function createInboundPipeline(deps: InboundDeps): InboundPipeline {
   async function runEvent(
     key: string,
     userId: string,
+    orderKey: number,
     signal: AbortSignal,
     work: () => Promise<void>,
   ): Promise<void> {
@@ -370,12 +403,19 @@ export function createInboundPipeline(deps: InboundDeps): InboundPipeline {
     }
     try {
       let started = false;
-      const run = queue.run(userId, () => {
-        started = true;
-        return work();
-      });
+      const enter = () =>
+        queue.run(userId, () => {
+          started = true;
+          return work();
+        });
+      const run =
+        reorderWindowMs > 0
+          ? new Promise<void>((resolve, reject) =>
+              afterWindow(userId, orderKey, () => void enter().then(resolve, reject)),
+            )
+          : enter();
       run.catch(() => undefined); // may lose the race below; its outcome is then irrelevant
-      // Still queued at the deadline → give up now (work will not start). Once started,
+      // Still waiting or queued at the deadline → give up now (work will not start). Once started,
       // the aborted Chatwoot calls end it, so a completed write is never reported as failed.
       const queuedTooLong = new Promise<never>((_, reject) =>
         signal.addEventListener(
@@ -424,7 +464,7 @@ export function createInboundPipeline(deps: InboundDeps): InboundPipeline {
         case 'message': {
           const m = event.message;
           return withDeadline((signal) =>
-            runEvent(`in:${m.mid}`, m.userId, signal, () => {
+            runEvent(`in:${m.mid}`, m.userId, m.timestamp, signal, () => {
               if (m.chatId) chatIds.set(m.userId, m.chatId);
               return deliver(m, signal);
             }),
@@ -433,7 +473,7 @@ export function createInboundPipeline(deps: InboundDeps): InboundPipeline {
         case 'edit': {
           const m = event.message;
           return withDeadline((signal) =>
-            runEvent(`edit:${m.mid}:${event.editedAt}`, m.userId, signal, () => {
+            runEvent(`edit:${m.mid}:${event.editedAt}`, m.userId, event.editedAt, signal, () => {
               if (m.chatId) chatIds.set(m.userId, m.chatId);
               return deliverEdit(m, event.editedAt, signal);
             }),
@@ -441,20 +481,28 @@ export function createInboundPipeline(deps: InboundDeps): InboundPipeline {
         }
         case 'delete':
           return withDeadline((signal) =>
-            runEvent(`del:${event.mid}`, event.userId, signal, () =>
+            runEvent(`del:${event.mid}`, event.userId, event.timestamp, signal, () =>
               deliverDelete(event.mid, event.userId, event.chatId, signal),
             ),
           );
         case 'bot_stopped':
           return withDeadline((signal) =>
-            runEvent(`stop:${event.userId}:${event.timestamp}`, event.userId, signal, () =>
-              deliverBotNote(event.userId, BOT_STOPPED_NOTE, signal),
+            runEvent(
+              `stop:${event.userId}:${event.timestamp}`,
+              event.userId,
+              event.timestamp,
+              signal,
+              () => deliverBotNote(event.userId, BOT_STOPPED_NOTE, signal),
             ),
           );
         case 'bot_started':
           return withDeadline((signal) =>
-            runEvent(`start:${event.userId}:${event.timestamp}`, event.userId, signal, () =>
-              deliverBotNote(event.userId, BOT_STARTED_NOTE, signal),
+            runEvent(
+              `start:${event.userId}:${event.timestamp}`,
+              event.userId,
+              event.timestamp,
+              signal,
+              () => deliverBotNote(event.userId, BOT_STARTED_NOTE, signal),
             ),
           );
         case 'ignored':

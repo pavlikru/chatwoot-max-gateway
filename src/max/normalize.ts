@@ -42,6 +42,7 @@ function normalize(update: MaxUpdate, botUserId?: string): InboundEvent {
         mid: update.message_id,
         userId: update.user_id,
         chatId: update.chat_id,
+        timestamp: update.timestamp,
       };
     case 'bot_started':
     case 'bot_stopped':

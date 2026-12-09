@@ -58,8 +58,8 @@ export type InboundEvent =
    * re-relayed, so `attachments` is empty); `editedAt` is the update `timestamp` (ms).
    */
   | { kind: 'edit'; message: IncomingMessage; editedAt: number }
-  /** D7: the user deleted the message `mid` (`message_removed`). */
-  | { kind: 'delete'; mid: string; userId: string; chatId: string }
+  /** D7: the user deleted the message `mid` (`message_removed`); `timestamp` is the update's (ms). */
+  | { kind: 'delete'; mid: string; userId: string; chatId: string; timestamp: number }
   /** D10: the user stopped or (re)started the bot; the agent gets a private note. */
   | { kind: 'bot_started' | 'bot_stopped'; userId: string; timestamp: number }
   /** Nothing to do (other chat types, bots, recognized-but-later update types). Debug log, ACK. */

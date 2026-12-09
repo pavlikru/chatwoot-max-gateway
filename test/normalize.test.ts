@@ -253,6 +253,7 @@ describe('normalizeUpdate: message_edited / message_removed (D7)', () => {
       mid: 'mid.00000000000000000000000000000001',
       userId: '1000001',
       chatId: '3000003',
+      timestamp: 1796760547482,
     });
   });
 

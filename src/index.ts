@@ -3,7 +3,7 @@ import { createLogger, type Logger } from './logger.js';
 import { buildServer } from './server.js';
 import { ChatwootClient } from './chatwoot/client.js';
 import { createDedupStore } from './core/dedup.js';
-import { createInboundPipeline } from './core/inbound.js';
+import { REORDER_WINDOW_MS, createInboundPipeline } from './core/inbound.js';
 import { createOutboundPipeline } from './core/outbound.js';
 import type { ChatwootWebhookPayload } from './chatwoot/types.js';
 import { normalizeChatwootEvent } from './chatwoot/webhook.js';
@@ -47,6 +47,8 @@ async function main(): Promise<void> {
     logger,
     avatarUrlFor: async (chatId, signal) =>
       (await max.getChat(chatId, signal)).dialog_with_user?.avatar_url,
+    // Long polling returns a user's updates in order and handles them one by one.
+    reorderWindowMs: config.maxMode === 'webhook' ? REORDER_WINDOW_MS : 0,
   });
   const onMaxUpdate = (raw: unknown): Promise<void> =>
     track(inbound.handle(normalizeUpdate(raw, botUserId)));
